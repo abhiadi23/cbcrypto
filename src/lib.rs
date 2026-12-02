@@ -18,6 +18,7 @@ use pyo3::types::{PyByteArray, PyBytes};
 use sha2::digest::generic_array::{typenum::U64, GenericArray as ShaBlock};
 use sha2::{Digest, Sha256};
 
+mod bridge;
 mod engine;
 mod pacer;
 mod tl;
@@ -1664,6 +1665,7 @@ fn backend() -> String {
 #[pymodule]
 fn cbcrypto(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_after_fork, m)?)?;
+    bridge::register(m)?;
     // after os.fork() the child must not replay the parent's buffered padding bytes
     let py = m.py();
     if let Ok(os) = py.import_bound("os") {
@@ -1692,4 +1694,4 @@ fn cbcrypto(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tl::register(m)?;
     let _ = PyOverflowError::new_err("");
     Ok(())
-                            }
+            }
