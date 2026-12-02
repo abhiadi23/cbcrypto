@@ -676,6 +676,8 @@ struct Gate {
     cancel: AtomicBool,
     mem: bool,
     chunks: Mutex<MemState>,
+    /// signalled whenever a chunk lands in `chunks`: lets a native (non-Python) reader sleep instead of polling
+    cv: std::sync::Condvar,
     st: Mutex<GateState>,
 }
 
@@ -696,6 +698,35 @@ impl Gate {
 
     fn put(&self, abs_chunk: u64, data: Vec<u8>) {
         self.chunks.lock().unwrap().map.insert(abs_chunk, data);
+        self.cv.notify_all();
+    }
+
+    /// Native (GIL-free) reader: the next finished chunks, in order and without gaps (at most `max`),
+    /// waiting up to `wait` for the first one. Taking them is what lets the engine fetch further.
+    fn take_ready(&self, max: usize, wait: Duration) -> Vec<Vec<u8>> {
+        let (unit, size) = {
+            let st = self.st.lock().unwrap();
+            (st.unit.max(1), st.size)
+        };
+        let mut m = self.chunks.lock().unwrap();
+        if !m.map.contains_key(&m.next_abs) {
+            m = self.cv.wait_timeout_while(m, wait, |m| !m.map.contains_key(&m.next_abs)).unwrap().0;
+        }
+        let mut out = Vec::new();
+        while out.len() < max {
+            let k = m.next_abs;
+            match m.map.remove(&k) {
+                Some(v) => {
+                    out.push(v);
+                    m.next_abs += 1;
+                }
+                None => break,
+            }
+        }
+        let at = (m.next_abs * unit).min(size);
+        drop(m);
+        self.consumed.fetch_max(at, Ordering::AcqRel);
+        out
     }
 
     /// chunk `idx` (counted from the transfer start) is on disk: advance the contiguous watermark
@@ -741,6 +772,7 @@ impl StreamCtl {
                 cancel: AtomicBool::new(false),
                 mem: memory,
                 chunks: Mutex::new(MemState { map: std::collections::HashMap::new(), next_abs: 0, inited: false }),
+                cv: std::sync::Condvar::new(),
                 st: Mutex::new(GateState { done: Vec::new(), next: 0, start: 0, unit: 1, size: 0 }),
             }),
         }
@@ -1565,6 +1597,142 @@ fn run_transfer(
     Ok(done)
 }
 
+
+// ------------------------------------------------------------------ native streaming (no Python at all)
+
+/// Everything one native stream job needs, fixed when a link is registered (Python computes it once).
+#[derive(Clone)]
+pub(crate) struct NativeParams {
+    pub conn: ConnCfg,
+    pub req_prefix: Vec<u8>,
+    pub inflight: usize,
+    pub max_reconnects: u32,
+    pub connections: usize,
+    pub paced: bool,
+    pub rate: f64,
+    pub burst: f64,
+    pub ceiling: f64,
+    pub step: f64,
+    pub growth: f64,
+    pub slow_start_cap: f64,
+    pub floor: f64,
+    pub burst_credit: f64,
+    pub sustain: f64,
+    pub flood_each_cap: f64,
+    pub flood_total_cap: f64,
+}
+
+/// One running engine job whose chunks are taken by a Rust thread (the HTTP bridge), not by Python.
+pub(crate) struct NativeJob {
+    sh: Arc<Shared>,
+    gate: Arc<Gate>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl NativeJob {
+    pub(crate) fn take_ready(&self, max: usize, wait: Duration) -> Vec<Vec<u8>> {
+        self.gate.take_ready(max, wait)
+    }
+    pub(crate) fn running(&self) -> bool {
+        self.sh.active.load(Ordering::SeqCst) > 0
+    }
+    /// every chunk of this job has been fetched
+    pub(crate) fn complete(&self) -> bool {
+        self.sh.completed.load(Ordering::SeqCst) >= self.sh.remaining
+    }
+    pub(crate) fn error(&self) -> Option<EngineError> {
+        let e = self.sh.err.lock().unwrap().clone();
+        e.or_else(|| self.sh.last_err.lock().unwrap().clone())
+    }
+    pub(crate) fn cancel(&self) {
+        self.sh.cancel.store(true, Ordering::SeqCst);
+        self.gate.cancel.store(true, Ordering::SeqCst);
+    }
+    /// wait for the workers; a job that finished normally hands its warm connections back to the pool here
+    pub(crate) fn finish(self) {
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+fn devnull() -> std::io::Result<File> {
+    let path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+/// Start downloading the chunks that cover bytes `[first, last_byte]` (``first`` chunk aligned) into
+/// memory. Unlike the Python route this never fetches past ``last_byte``, so a 4 MiB segment request
+/// costs 4 MiB of Telegram traffic and not a read-ahead window more.
+pub(crate) fn start_native(p: &NativeParams, size: u64, unit: u64, first: u64, last_byte: u64, window: u64) -> Result<NativeJob, EngineError> {
+    if unit == 0 || first % unit != 0 || first >= size || last_byte < first {
+        return Err(EngineError::Protocol("bad native range".into()));
+    }
+    let last = last_byte.min(size - 1);
+    let total = ((last + 1 - first).div_ceil(unit)) as usize;
+    let cfg = TransferCfg {
+        conn: p.conn.clone(),
+        mode: Mode::Download,
+        inflight: p.inflight.max(1),
+        max_reconnects: p.max_reconnects,
+        req_prefix: p.req_prefix.clone(),
+        file_id: 0,
+        is_big: false,
+        total_parts: 0,
+    };
+    let pacer = pacer_cfg(p.paced, p.rate, p.burst, p.ceiling, p.step, p.growth, p.slow_start_cap, p.floor, p.burst_credit, p.sustain);
+    let n = p.connections.max(1).min(total.max(1));
+    let gate = Arc::new(Gate {
+        window: AtomicU64::new(window),
+        consumed: AtomicU64::new(0),
+        watermark: AtomicU64::new(0),
+        cancel: AtomicBool::new(false),
+        mem: true,
+        chunks: Mutex::new(MemState { map: HashMap::new(), next_abs: 0, inited: false }),
+        cv: std::sync::Condvar::new(),
+        st: Mutex::new(GateState { done: Vec::new(), next: 0, start: 0, unit: 1, size: 0 }),
+    });
+    gate.init(first, unit, size, total);
+    let sh = Arc::new(Shared {
+        shed: Shed::new(true, n),
+        gate: Some(gate.clone()),
+        cancel: AtomicBool::new(false),
+        err: Mutex::new(None),
+        last_err: Mutex::new(None),
+        done_bytes: AtomicU64::new(0),
+        active: AtomicUsize::new(n),
+        next: AtomicUsize::new(0),
+        total,
+        retry: Mutex::new(VecDeque::new()),
+        pacer: pacer.as_ref().map(|c| make_pacer(&cfg, c)),
+        flood_slept: Mutex::new(0.0),
+        flood_events: Mutex::new(Vec::new()),
+        floods: AtomicU64::new(0),
+        flood_ms: AtomicU64::new(0),
+        flood_max_ms: AtomicU64::new(0),
+        reconnects: AtomicU64::new(0),
+        timeouts: AtomicU64::new(0),
+        server_errs: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
+        remaining: total,
+        last_progress: Mutex::new(Instant::now()),
+        stall_limit: Duration::from_secs_f64((cfg.conn.read_timeout.as_secs_f64() * 2.0 + p.flood_each_cap + 5.0).max(10.0)),
+        flood_total_cap: p.flood_total_cap,
+        flood_each_cap: p.flood_each_cap,
+        file: devnull().map_err(ioerr)?,
+        size,
+        unit,
+        start: first,
+    });
+    let handles = (0..n)
+        .map(|_| {
+            let (s, c) = (sh.clone(), cfg.clone());
+            std::thread::spawn(move || worker(s, c))
+        })
+        .collect();
+    Ok(NativeJob { sh, gate, handles })
+}
+
 fn pacer_cfg(paced: bool, rate: f64, burst: f64, ceiling: f64, step: f64, growth: f64, cap: f64, floor: f64, burst_credit: f64, sustain: f64) -> Option<PacerCfg> {
     paced.then_some(PacerCfg { rate, burst, ceiling, step, growth, slow_start_cap: cap, hard_floor: floor, burst_credit, sustain })
 }
@@ -2156,6 +2324,7 @@ mod e2e_tests {
             cancel: AtomicBool::new(false),
             mem,
             chunks: Mutex::new(MemState { map: std::collections::HashMap::new(), next_abs: 0, inited: false }),
+            cv: std::sync::Condvar::new(),
             st: Mutex::new(GateState { done: Vec::new(), next: 0, start: 0, unit: 1, size: 0 }),
         });
         gate.init(start, unit, size, total);
@@ -2344,6 +2513,7 @@ mod e2e_tests {
             cancel: AtomicBool::new(false),
             mem: false,
             chunks: Mutex::new(MemState { map: std::collections::HashMap::new(), next_abs: 0, inited: false }),
+            cv: std::sync::Condvar::new(),
             st: Mutex::new(GateState { done: Vec::new(), next: 0, start: 0, unit: 1, size: 0 }),
         };
         g.init(1000, 100, 1450, 5); // chunks at 1000,1100,1200,1300,1400(50 bytes)
@@ -2390,4 +2560,4 @@ mod e2e_tests {
         assert_eq!(srv.accepted.load(Ordering::SeqCst), after_first, "second transfer must dial nothing new");
         assert_eq!(srv.parts.lock().unwrap().len(), 200);
     }
-                  }
+    }
