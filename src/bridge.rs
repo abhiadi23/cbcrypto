@@ -14,18 +14,24 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 
-use crate::engine::{start_native, ConnCfg, EngineError, NativeParams};
+use crate::engine::{start_native, ConnCfg, EngineError, NativeJob, NativeParams};
 
 const MIB: u64 = 1 << 20;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CONNS: usize = 128;
 const STALL: Duration = Duration::from_secs(90);
+/// boundary chunks kept per link so a neighbouring range does not fetch (and decrypt) them again
+const CACHE_SLOTS: usize = 8;
+const MIN_TOKEN: usize = 16;
+const IDLE: Duration = Duration::from_secs(60);
+/// the file handlers need very little stack: parse a request, copy bytes
+const HANDLER_STACK: usize = 256 * 1024;
 
 struct Link {
     params: Mutex<NativeParams>,
@@ -34,9 +40,89 @@ struct Link {
     name: String,
     mime: String,
     window: u64,
+    etag: String,
     requests: AtomicU64,
     bytes: AtomicU64,
+    /// bytes taken from the engine (what Telegram was asked for); `engine_bytes - bytes` is wasted traffic
+    engine_bytes: AtomicU64,
+    cache_bytes: AtomicU64,
+    cache_hits: AtomicU64,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    rejected: AtomicU64,
     last_error: Mutex<Option<String>>,
+    cache: Mutex<Vec<(u64, Arc<Vec<u8>>)>>,
+}
+
+impl Link {
+    fn cache_get(&self, off: u64) -> Option<Arc<Vec<u8>>> {
+        self.cache.lock().unwrap().iter().find(|(o, _)| *o == off).map(|(_, c)| c.clone())
+    }
+    fn cache_put(&self, off: u64, c: Arc<Vec<u8>>) {
+        let mut v = self.cache.lock().unwrap();
+        v.retain(|(o, _)| *o != off);
+        v.push((off, c));
+        while v.len() > CACHE_SLOTS {
+            v.remove(0);
+        }
+    }
+}
+
+/// counts a request as active for the lifetime of the guard (peak concurrency is what proves a downloader is multi-threaded)
+struct Active(Arc<Link>);
+impl Active {
+    fn new(l: &Arc<Link>) -> Active {
+        let n = l.active.fetch_add(1, Ordering::SeqCst) + 1;
+        l.peak.fetch_max(n, Ordering::SeqCst);
+        Active(l.clone())
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// At most `max` engine jobs run at once. Every job holds up to a window of chunks in RAM and a few sockets to
+/// Telegram, so this is what keeps a crowd of clients (or one broken client) from eating the machine.
+struct Limiter {
+    used: Mutex<usize>,
+    cv: Condvar,
+    max: usize,
+}
+struct Permit(&'static Limiter);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= 1;
+        self.0.cv.notify_one();
+    }
+}
+fn limiter() -> &'static Limiter {
+    static L: OnceLock<Limiter> = OnceLock::new();
+    L.get_or_init(|| {
+        let max = std::env::var("CBCRYPTO_BRIDGE_MAX_JOBS").ok().and_then(|v| v.parse().ok()).filter(|n| *n >= 1).unwrap_or(8);
+        Limiter { used: Mutex::new(0), cv: Condvar::new(), max }
+    })
+}
+/// longest an HTTP request waits for a free job slot before it is told to come back (503)
+fn job_wait() -> Duration {
+    static W: OnceLock<Duration> = OnceLock::new();
+    *W.get_or_init(|| Duration::from_millis(std::env::var("CBCRYPTO_BRIDGE_JOB_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)))
+}
+
+fn acquire(wait: Duration) -> Option<Permit> {
+    let l = limiter();
+    let deadline = Instant::now() + wait;
+    let mut used = l.used.lock().unwrap();
+    while *used >= l.max {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        used = l.cv.wait_timeout(used, left).unwrap().0;
+    }
+    *used += 1;
+    Some(Permit(l))
 }
 
 struct Server {
@@ -63,8 +149,21 @@ struct Req {
     query: String,
     http11: bool,
     range: Option<String>,
+    if_range: Option<String>,
     host: Option<String>,
     close: bool,
+}
+
+/// One header line, never more than what is left of the head budget: a peer that sends bytes without a
+/// newline cannot make this grow beyond MAX_HEAD.
+fn bounded_line(rd: &mut BufReader<TcpStream>, line: &mut String, used: usize) -> Option<usize> {
+    use std::io::Read;
+    let room = (MAX_HEAD + 1).saturating_sub(used) as u64;
+    let n = rd.by_ref().take(room).read_line(line).ok()?;
+    if n as u64 >= room && !line.ends_with('\n') {
+        return None;
+    }
+    Some(n)
 }
 
 fn read_request(rd: &mut BufReader<TcpStream>) -> Option<Req> {
@@ -73,7 +172,7 @@ fn read_request(rd: &mut BufReader<TcpStream>) -> Option<Req> {
     // tolerate stray blank lines between pipelined requests
     loop {
         line.clear();
-        let n = rd.read_line(&mut line).ok()?;
+        let n = bounded_line(rd, &mut line, total)?;
         if n == 0 {
             return None;
         }
@@ -93,10 +192,10 @@ fn read_request(rd: &mut BufReader<TcpStream>) -> Option<Req> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
-    let mut req = Req { method, path, query, http11: version.eq_ignore_ascii_case("HTTP/1.1"), range: None, host: None, close: false };
+    let mut req = Req { method, path, query, http11: version.eq_ignore_ascii_case("HTTP/1.1"), range: None, if_range: None, host: None, close: false };
     loop {
         line.clear();
-        let n = rd.read_line(&mut line).ok()?;
+        let n = bounded_line(rd, &mut line, total)?;
         if n == 0 {
             return None;
         }
@@ -112,6 +211,7 @@ fn read_request(rd: &mut BufReader<TcpStream>) -> Option<Req> {
             let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
             match k.as_str() {
                 "range" => req.range = Some(v.to_ascii_lowercase()),
+                "if-range" => req.if_range = Some(v.to_string()),
                 "host" => req.host = Some(v.to_string()),
                 "connection" => req.close = v.eq_ignore_ascii_case("close"),
                 _ => {}
@@ -130,6 +230,7 @@ fn reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         416 => "Range Not Satisfiable",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
@@ -194,6 +295,30 @@ fn pct(name: &str) -> String {
     o
 }
 
+/// A mime type goes into a header line and the sender of a file chooses it: keep only what a mime type may hold.
+fn clean_mime(m: &str) -> String {
+    let ok = !m.is_empty()
+        && m.len() <= 100
+        && m.contains('/')
+        && m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'+' | b'-' | b'_' | b';' | b'=' | b' '));
+    if ok { m.to_string() } else { "application/octet-stream".to_string() }
+}
+
+/// 24 random url-safe characters (144 bits) for a link token.
+fn new_token() -> Result<String, String> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut b = [0u8; 18];
+    getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+    let mut o = String::with_capacity(24);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
+        for sh in [18, 12, 6, 0] {
+            o.push(A[((n >> sh) & 63) as usize] as char);
+        }
+    }
+    Ok(o)
+}
+
 fn ascii_name(name: &str) -> String {
     name.chars().map(|c| if (' '..='~').contains(&c) && c != '"' && c != '\\' { c } else { '_' }).collect()
 }
@@ -234,26 +359,73 @@ enum Body {
     Cut,
 }
 
-/// Run one engine job for `[start, end]` and copy its chunks to the socket.
-fn stream_range(s: &mut TcpStream, link: &Link, start: u64, end: u64, status: u16, hdrs: &[(&str, String)], head_only: bool, keep: bool) -> std::io::Result<Body> {
+/// Cancel a job without making the caller wait for it: its workers may be blocked on a Telegram socket for up to the
+/// read timeout, and the HTTP client must not be held that long. The slot is given back when the workers are gone.
+fn abort(job: NativeJob, permit: Permit) {
+    job.cancel();
+    let _ = std::thread::Builder::new().stack_size(HANDLER_STACK).spawn(move || {
+        job.finish();
+        drop(permit);
+    });
+}
+
+/// Answer `[start, end]`: first from a cached boundary chunk if one is there, then from one engine job that covers
+/// only the chunks still missing.
+fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, status: u16, hdrs: &[(&str, String)], head_only: bool, keep: bool) -> std::io::Result<Body> {
     if head_only {
         s.write_all(&head(status, hdrs))?;
         return Ok(Body::Done);
     }
-    let first = start / link.chunk * link.chunk;
-    let window = link.window.min(((end - first + 1).div_ceil(link.chunk) + 1) * link.chunk).max(2 * link.chunk);
+    let chunk = link.chunk;
+    let first = start / chunk * chunk;
+    let mut skip = (start - first) as usize;
+    let mut remaining = end - start + 1;
+    let mut sent_head = false;
+    let mut job_first = first;
+
+    // the chunk the previous neighbouring range ended in: no second trip to Telegram, no second decryption
+    if let Some(c) = link.cache_get(first) {
+        s.write_all(&head(status, hdrs))?;
+        sent_head = true;
+        let avail = &c[skip.min(c.len())..];
+        let n = (avail.len() as u64).min(remaining) as usize;
+        s.write_all(&avail[..n])?;
+        remaining -= n as u64;
+        skip = 0;
+        link.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        link.cache_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        link.cache_hits.fetch_add(1, Ordering::Relaxed);
+        if remaining == 0 {
+            return Ok(Body::Done);
+        }
+        job_first = first + chunk;
+    }
+
+    let Some(permit) = acquire(job_wait()) else {
+        link.rejected.fetch_add(1, Ordering::Relaxed);
+        if sent_head {
+            return Ok(Body::Cut);
+        }
+        simple(s, 503, "busy, retry", keep, &[("Retry-After", "1".to_string())])?;
+        return Ok(Body::Done);
+    };
     let params = link.params.lock().unwrap().clone();
-    let job = match start_native(&params, link.size, link.chunk, first, end, window) {
+    // enough read-ahead to keep every request of the pipeline busy, never more than the link's window
+    let pipeline = ((params.connections * params.inflight) as u64 + 2) * chunk;
+    let window = link.window.max(pipeline);
+    let job = match start_native(&params, link.size, chunk, job_first, end, window) {
         Ok(j) => j,
         Err(e) => {
             *link.last_error.lock().unwrap() = Some(describe(&e));
+            drop(permit);
+            if sent_head {
+                return Ok(Body::Cut);
+            }
             simple(s, 502, "upstream error", keep, &[])?;
             return Ok(Body::Done);
         }
     };
-    let mut skip = (start - first) as usize;
-    let mut remaining = end - start + 1;
-    let mut sent_head = false;
+    let mut off = job_first;
     let mut last_progress = Instant::now();
     let mut outcome = Body::Done;
 
@@ -265,10 +437,9 @@ fn stream_range(s: &mut TcpStream, link: &Link, start: u64, end: u64, status: u1
             if parts.is_empty() {
                 let msg = job.error().map(|e| describe(&e)).unwrap_or_else(|| "stopped early".into());
                 *link.last_error.lock().unwrap() = Some(msg);
+                outcome = if sent_head { Body::Cut } else { Body::Done };
                 if !sent_head {
                     simple(s, 502, "upstream error", keep, &[])?;
-                } else {
-                    outcome = Body::Cut; // mid-body: cut it, the client retries with a Range request
                 }
                 break;
             }
@@ -276,10 +447,9 @@ fn stream_range(s: &mut TcpStream, link: &Link, start: u64, end: u64, status: u1
         if parts.is_empty() {
             if last_progress.elapsed() > STALL {
                 *link.last_error.lock().unwrap() = Some("stalled".into());
+                outcome = if sent_head { Body::Cut } else { Body::Done };
                 if !sent_head {
                     simple(s, 502, "upstream stalled", keep, &[])?;
-                } else {
-                    outcome = Body::Cut;
                 }
                 break;
             }
@@ -287,41 +457,54 @@ fn stream_range(s: &mut TcpStream, link: &Link, start: u64, end: u64, status: u1
         }
         last_progress = Instant::now();
         if !sent_head {
-            s.write_all(&head(status, hdrs))?;
+            if let Err(e) = s.write_all(&head(status, hdrs)) {
+                abort(job, permit);
+                return Err(e);
+            }
             sent_head = true;
         }
         for part in parts {
-            let mut p: &[u8] = &part;
-            if skip > 0 {
-                let n = skip.min(p.len());
-                p = &p[n..];
-                skip -= n;
-            }
-            if p.len() as u64 > remaining {
-                p = &p[..remaining as usize];
-            }
-            if p.is_empty() {
-                continue;
-            }
-            if let Err(e) = s.write_all(p) {
-                job.cancel();
-                job.finish();
+            let part_off = off;
+            let part_len = part.len();
+            off += part_len as u64;
+            link.engine_bytes.fetch_add(part_len as u64, Ordering::Relaxed);
+            let a = skip.min(part_len);
+            skip -= a;
+            let b = if (part_len - a) as u64 > remaining { a + remaining as usize } else { part_len };
+            // the range ends inside this chunk: the next range usually starts right after it. Keep the chunk BEFORE
+            // the bytes go out, so a client that sends its next request at once always finds it.
+            let tail = b > a && (b - a) as u64 == remaining && end + 1 < part_off + part_len as u64;
+            let sent = if tail {
+                let kept = Arc::new(part);
+                link.cache_put(part_off, kept.clone());
+                s.write_all(&kept[a..b])
+            } else if b > a {
+                s.write_all(&part[a..b])
+            } else {
+                Ok(())
+            };
+            if let Err(e) = sent {
+                abort(job, permit);
                 return Err(e);
             }
-            remaining -= p.len() as u64;
-            link.bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
+            if b > a {
+                remaining -= (b - a) as u64;
+                link.bytes.fetch_add((b - a) as u64, Ordering::Relaxed);
+            }
         }
     }
     if remaining > 0 || matches!(outcome, Body::Cut) {
-        job.cancel();
+        abort(job, permit);
+        return Ok(if matches!(outcome, Body::Cut) { Body::Cut } else { outcome });
     }
     job.finish(); // a job that fetched everything returns its warm Telegram connections to the pool here
+    drop(permit);
     Ok(outcome)
 }
 
 fn handle(mut s: TcpStream, srv: Arc<Server>) {
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = s.set_read_timeout(Some(IDLE));
     let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
     let Ok(clone) = s.try_clone() else { return };
     let mut rd = BufReader::new(clone);
@@ -351,6 +534,7 @@ fn serve(s: &mut TcpStream, srv: &Server, req: &Req, keep: bool) -> std::io::Res
         return Ok(keep);
     };
     link.requests.fetch_add(1, Ordering::Relaxed);
+    let _active = Active::new(&link);
     let conn = if keep { "keep-alive" } else { "close" }.to_string();
     let size = link.size;
 
@@ -372,7 +556,12 @@ fn serve(s: &mut TcpStream, srv: &Server, req: &Req, keep: bool) -> std::io::Res
         return Ok(keep);
     }
 
-    let (start, end, status) = match req.range.as_deref().map(|r| parse_range(r, size)) {
+    // If-Range: a validator that is not ours means the client's copy is of something else: send it all
+    let range = match (&req.range, &req.if_range) {
+        (Some(_), Some(v)) if v.trim() != link.etag => None,
+        (r, _) => r.as_deref(),
+    };
+    let (start, end, status) = match range.map(|r| parse_range(r, size)) {
         None | Some(Ok(None)) => (0, size - 1, 200u16),
         Some(Ok(Some((a, b)))) => (a, b, 206u16),
         Some(Err(())) => {
@@ -384,8 +573,10 @@ fn serve(s: &mut TcpStream, srv: &Server, req: &Req, keep: bool) -> std::io::Res
         ("Content-Type", link.mime.clone()),
         ("Content-Length", (end - start + 1).to_string()),
         ("Accept-Ranges", "bytes".to_string()),
+        ("ETag", link.etag.clone()),
         ("Content-Disposition", format!("attachment; filename=\"{}\"; filename*=UTF-8''{}", ascii_name(&link.name), pct(&link.name))),
         ("Cache-Control", "private, max-age=3600".to_string()),
+        ("X-Content-Type-Options", "nosniff".to_string()),
         ("Connection", conn),
     ];
     if status == 206 {
@@ -402,17 +593,28 @@ fn accept_loop(listener: TcpListener, srv: Arc<Server>) {
         if srv.stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(s) = conn else { continue };
+        let s = match conn {
+            Ok(s) => s,
+            Err(_) => {
+                // out of file descriptors and the like: back off, or this loop would spin at 100% CPU
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         if srv.conns.load(Ordering::Relaxed) >= MAX_CONNS {
             drop(s);
             continue;
         }
         srv.conns.fetch_add(1, Ordering::Relaxed);
         let srv2 = srv.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().stack_size(HANDLER_STACK).spawn(move || {
             handle(s, srv2.clone());
             srv2.conns.fetch_sub(1, Ordering::Relaxed);
         });
+        if spawned.is_err() {
+            srv.conns.fetch_sub(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -455,7 +657,7 @@ fn bridge_stop() {
                     chunk_size=1048576, connections=4, inflight=1, paced=true, rate=24.0, burst=4.0, ceiling=36.0,
                     step=1.0, growth=1.5, slow_start_cap=36.0, time_offset=0.0, recv_buffer=0, read_timeout=30.0,
                     flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5, floor=1.0, burst_credit=0.0,
-                    sustain=0.0, window=16777216))]
+                    sustain=0.0, window=8388608))]
 #[allow(clippy::too_many_arguments)]
 fn bridge_register(
     token: String,
@@ -489,15 +691,18 @@ fn bridge_register(
     burst_credit: f64,
     sustain: f64,
     window: u64,
-) -> PyResult<()> {
-    if size == 0 || chunk_size == 0 || chunk_size % 4096 != 0 || chunk_size > MIB {
-        return Err(PyValueError::new_err("bad size / chunk_size"));
+) -> PyResult<String> {
+    // Telegram takes a limit that is a multiple of 4 KiB and divides 1 MiB: then no request crosses a 1 MiB boundary
+    if size == 0 || chunk_size == 0 || chunk_size % 4096 != 0 || chunk_size > MIB || MIB % chunk_size != 0 {
+        return Err(PyValueError::new_err("chunk_size must be a multiple of 4096 that divides 1 MiB"));
     }
     if auth_key.len() != 256 || auth_key_id.len() != 8 {
         return Err(PyValueError::new_err("auth_key must be 256 bytes and auth_key_id 8"));
     }
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err(PyValueError::new_err("token must be [A-Za-z0-9_-]+"));
+    // an empty token means: make one here (24 random characters), so Python never has to
+    let token = if token.is_empty() { new_token().map_err(pyo3::exceptions::PyRuntimeError::new_err)? } else { token };
+    if token.len() < MIN_TOKEN || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(PyValueError::new_err("token must be [A-Za-z0-9_-]{16,}"));
     }
     let params = NativeParams {
         conn: ConnCfg {
@@ -532,15 +737,66 @@ fn bridge_register(
         params: Mutex::new(params),
         size,
         chunk: chunk_size,
+        etag: etag_for(size, &name),
         name,
-        mime,
+        mime: clean_mime(&mime),
         window: window.max(2 * chunk_size),
         requests: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
+        engine_bytes: AtomicU64::new(0),
+        cache_bytes: AtomicU64::new(0),
+        cache_hits: AtomicU64::new(0),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        rejected: AtomicU64::new(0),
         last_error: Mutex::new(None),
+        cache: Mutex::new(Vec::new()),
     });
-    links().lock().unwrap().insert(token, link);
-    Ok(())
+    links().lock().unwrap().insert(token.clone(), link);
+    Ok(token)
+}
+
+/// A strong validator that depends on what the file is, not on which link serves it.
+fn etag_for(size: u64, name: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a
+    for b in name.bytes().chain(size.to_le_bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("\"cb-{size:x}-{h:x}\"")
+}
+
+/// The URL a downloader should be given: the playlist (`playlist=true`, with `seg` bytes per segment) or the file.
+#[pyfunction]
+#[pyo3(signature = (token, playlist=true, seg=0))]
+fn bridge_url(token: &str, playlist: bool, seg: u64) -> PyResult<String> {
+    let l = links().lock().unwrap().get(token).cloned().ok_or_else(|| PyKeyError::new_err(token.to_string()))?;
+    let port = server_slot().lock().unwrap().as_ref().map(|s| s.port).ok_or_else(|| PyValueError::new_err("bridge not started"))?;
+    let name = pct(&l.name);
+    Ok(if playlist {
+        let q = if seg > 0 { format!("?seg={seg}") } else { String::new() };
+        format!("http://127.0.0.1:{port}/p/{token}/{name}.m3u8{q}")
+    } else {
+        format!("http://127.0.0.1:{port}/s/{token}/{name}")
+    })
+}
+
+/// Counters of a link: what clients got, what Telegram was asked for, what the cache saved, how many requests ran at once.
+#[pyfunction]
+fn bridge_stats(py: Python<'_>, token: &str) -> PyResult<PyObject> {
+    use pyo3::types::PyDict;
+    let l = links().lock().unwrap().get(token).cloned().ok_or_else(|| PyKeyError::new_err(token.to_string()))?;
+    let d = PyDict::new_bound(py);
+    d.set_item("requests", l.requests.load(Ordering::Relaxed))?;
+    d.set_item("bytes_sent", l.bytes.load(Ordering::Relaxed))?;
+    d.set_item("engine_bytes", l.engine_bytes.load(Ordering::Relaxed))?;
+    d.set_item("cache_bytes", l.cache_bytes.load(Ordering::Relaxed))?;
+    d.set_item("cache_hits", l.cache_hits.load(Ordering::Relaxed))?;
+    d.set_item("active", l.active.load(Ordering::Relaxed))?;
+    d.set_item("peak", l.peak.load(Ordering::Relaxed))?;
+    d.set_item("rejected", l.rejected.load(Ordering::Relaxed))?;
+    d.set_item("last_error", l.last_error.lock().unwrap().clone())?;
+    Ok(d.into())
 }
 
 /// Swap the request prefix of a link (a refreshed file reference) without changing its URL.
@@ -560,6 +816,13 @@ fn bridge_status(token: &str) -> PyResult<(u64, u64, Option<String>)> {
     Ok((l.requests.load(Ordering::Relaxed), l.bytes.load(Ordering::Relaxed), e))
 }
 
+/// (jobs running now, most jobs allowed at once)
+#[pyfunction]
+fn bridge_jobs() -> (usize, usize) {
+    let l = limiter();
+    (*l.used.lock().unwrap(), l.max)
+}
+
 #[pyfunction]
 fn bridge_remove(token: &str) -> bool {
     links().lock().unwrap().remove(token).is_some()
@@ -571,6 +834,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bridge_register, m)?)?;
     m.add_function(wrap_pyfunction!(bridge_update, m)?)?;
     m.add_function(wrap_pyfunction!(bridge_status, m)?)?;
+    m.add_function(wrap_pyfunction!(bridge_url, m)?)?;
+    m.add_function(wrap_pyfunction!(bridge_jobs, m)?)?;
+    m.add_function(wrap_pyfunction!(bridge_stats, m)?)?;
     m.add_function(wrap_pyfunction!(bridge_remove, m)?)?;
     Ok(())
 }
@@ -597,6 +863,47 @@ mod tests {
         assert!(p.contains("#EXT-X-BYTERANGE:4@0\n") && p.contains("#EXT-X-BYTERANGE:4@4\n") && p.contains("#EXT-X-BYTERANGE:2@8\n"));
         assert_eq!(p.matches("#EXT-X-BYTERANGE").count(), 3);
         assert!(p.ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn a_mime_type_cannot_carry_a_header_line() {
+        assert_eq!(clean_mime("video/mp4"), "video/mp4");
+        assert_eq!(clean_mime("video/x-matroska; charset=utf-8"), "video/x-matroska; charset=utf-8");
+        for evil in ["video/mp4\r\nX-Evil: 1", "a\nb/c", "nomime", "", "text/\u{e9}"] {
+            assert_eq!(clean_mime(evil), "application/octet-stream", "{evil:?}");
+        }
+        assert_eq!(clean_mime(&format!("a/{}", "b".repeat(200))), "application/octet-stream");
+    }
+
+    #[test]
+    fn tokens_are_24_url_safe_characters_and_differ() {
+        let (a, b) = (new_token().unwrap(), new_token().unwrap());
+        assert_eq!(a.len(), 24);
+        assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn the_boundary_cache_keeps_the_newest_slots_and_replaces_by_offset() {
+        let l = Link {
+            params: Mutex::new(NativeParams {
+                conn: ConnCfg { host: String::new(), port: 0, auth_key: vec![], auth_key_id: vec![], salt: 0, init_prefix: vec![], time_offset: 0.0, recv_buf: 0, read_timeout: Duration::from_secs(1) },
+                req_prefix: vec![], inflight: 1, max_reconnects: 0, connections: 1, paced: false, rate: 1.0, burst: 1.0, ceiling: 1.0, step: 1.0,
+                growth: 1.0, slow_start_cap: 1.0, floor: 1.0, burst_credit: 0.0, sustain: 0.0, flood_each_cap: 1.0, flood_total_cap: 1.0,
+            }),
+            size: 100, chunk: 4096, name: String::new(), mime: String::new(), window: 0, etag: String::new(),
+            requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
+            last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
+        };
+        for i in 0..(CACHE_SLOTS as u64 + 3) {
+            l.cache_put(i * 4096, Arc::new(vec![i as u8]));
+        }
+        assert!(l.cache_get(0).is_none() && l.cache_get(2 * 4096).is_none());      // oldest ones were dropped
+        assert_eq!(*l.cache_get((CACHE_SLOTS as u64 + 2) * 4096).unwrap(), vec![CACHE_SLOTS as u8 + 2]);
+        l.cache_put(5 * 4096, Arc::new(vec![99]));                                  // same offset: replaced, not duplicated
+        assert_eq!(*l.cache_get(5 * 4096).unwrap(), vec![99]);
+        assert_eq!(l.cache.lock().unwrap().len(), CACHE_SLOTS);
     }
 
     #[test]
