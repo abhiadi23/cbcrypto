@@ -44,7 +44,7 @@ downloads, in-memory/stream targets, resuming a partial upload.
 
 ## Install
 
-Linux x86-64 (glibc >= 2.34): `pip install cbcrypto-<version>-cp38-abi3-manylinux_2_34_x86_64.whl`
+Linux x86-64 (glibc >= 2.28): `pip install cbcrypto-<version>-cp38-abi3-manylinux_2_28_x86_64.whl`
 
 From source (Linux, macOS, Termux): `./build.sh` (needs Rust >= 1.70).
 

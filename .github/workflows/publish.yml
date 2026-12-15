@@ -3,7 +3,20 @@ on:
   release:
     types: [published]
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo.toml, Cargo.lock, pyproject.toml and the release tag must agree
+        run: |
+          cargo_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          lock_v=$(awk '/^name = "cbcrypto"$/{getline; gsub(/version = |"/,""); print; exit}' Cargo.lock)
+          py_v=$(awk '/^\[project\]/{p=1} p&&/^version = /{gsub(/version = |"/,""); print; exit}' pyproject.toml)
+          tag_v="${GITHUB_REF_NAME#v}"
+          echo "Cargo.toml=$cargo_v Cargo.lock=$lock_v pyproject=$py_v tag=$tag_v"
+          [ "$cargo_v" = "$lock_v" ] && [ "$cargo_v" = "$py_v" ] && [ "$cargo_v" = "$tag_v" ]
   wheels:
+    needs: [version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,6 +28,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: wheels, path: dist }
   sdist:
+    needs: [version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

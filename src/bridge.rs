@@ -1,3 +1,6 @@
+// NOTE: not compiled yet. lib.rs does not declare `mod bridge;` / call `bridge::register(m)` because engine.rs lacks the
+// native-job API this file imports (`start_native`, `NativeJob`, `NativeParams`). Once engine.rs has them, add
+// `mod bridge;` next to `mod engine;` and `bridge::register(m)?;` after `engine::register(m)?;` in lib.rs.
 //! A native HTTP/1.1 bridge: Telegram files over `127.0.0.1`, with no Python in the data path.
 //!
 //! N_m3u8DL-RE (and any other HTTP downloader) cannot speak MTProto. This module listens on loopback,
@@ -52,6 +55,10 @@ struct Link {
     rejected: AtomicU64,
     last_error: Mutex<Option<String>>,
     cache: Mutex<Vec<(u64, Arc<Vec<u8>>)>>,
+    /// most engine jobs this one link may run at once (0 = only the global limit applies)
+    max_jobs: usize,
+    jobs: Mutex<usize>,
+    jobs_cv: Condvar,
 }
 
 impl Link {
@@ -90,11 +97,18 @@ struct Limiter {
     cv: Condvar,
     max: usize,
 }
-struct Permit(&'static Limiter);
+struct Permit {
+    l: &'static Limiter,
+    link: Option<Arc<Link>>,
+}
 impl Drop for Permit {
     fn drop(&mut self) {
-        *self.0.used.lock().unwrap() -= 1;
-        self.0.cv.notify_one();
+        *self.l.used.lock().unwrap() -= 1;
+        self.l.cv.notify_one();
+        if let Some(link) = self.link.take() {
+            *link.jobs.lock().unwrap() -= 1;
+            link.jobs_cv.notify_one();
+        }
     }
 }
 fn limiter() -> &'static Limiter {
@@ -110,19 +124,38 @@ fn job_wait() -> Duration {
     *W.get_or_init(|| Duration::from_millis(std::env::var("CBCRYPTO_BRIDGE_JOB_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)))
 }
 
-fn acquire(wait: Duration) -> Option<Permit> {
-    let l = limiter();
+/// Take a slot of the link first (its `max_jobs`, so one download's many HTTP threads share its few Telegram
+/// connections), then one of the process-wide slots. Both are given back when the permit drops.
+fn acquire(wait: Duration, link: &Arc<Link>) -> Option<Permit> {
     let deadline = Instant::now() + wait;
+    if link.max_jobs > 0 {
+        let mut n = link.jobs.lock().unwrap();
+        while *n >= link.max_jobs {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            n = link.jobs_cv.wait_timeout(n, left).unwrap().0;
+        }
+        *n += 1;
+    }
+    let held = (link.max_jobs > 0).then(|| link.clone());
+    let l = limiter();
     let mut used = l.used.lock().unwrap();
     while *used >= l.max {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            drop(used);
+            if let Some(link) = held {
+                *link.jobs.lock().unwrap() -= 1;
+                link.jobs_cv.notify_one();
+            }
             return None;
         }
         used = l.cv.wait_timeout(used, left).unwrap().0;
     }
     *used += 1;
-    Some(Permit(l))
+    Some(Permit { l, link: held })
 }
 
 struct Server {
@@ -401,7 +434,7 @@ fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, statu
         job_first = first + chunk;
     }
 
-    let Some(permit) = acquire(job_wait()) else {
+    let Some(permit) = acquire(job_wait(), link) else {
         link.rejected.fetch_add(1, Ordering::Relaxed);
         if sent_head {
             return Ok(Body::Cut);
@@ -657,7 +690,7 @@ fn bridge_stop() {
                     chunk_size=1048576, connections=4, inflight=1, paced=true, rate=24.0, burst=4.0, ceiling=36.0,
                     step=1.0, growth=1.5, slow_start_cap=36.0, time_offset=0.0, recv_buffer=0, read_timeout=30.0,
                     flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5, floor=1.0, burst_credit=0.0,
-                    sustain=0.0, window=8388608))]
+                    sustain=0.0, window=8388608, max_jobs=0))]
 #[allow(clippy::too_many_arguments)]
 fn bridge_register(
     token: String,
@@ -691,6 +724,7 @@ fn bridge_register(
     burst_credit: f64,
     sustain: f64,
     window: u64,
+    max_jobs: usize,
 ) -> PyResult<String> {
     // Telegram takes a limit that is a multiple of 4 KiB and divides 1 MiB: then no request crosses a 1 MiB boundary
     if size == 0 || chunk_size == 0 || chunk_size % 4096 != 0 || chunk_size > MIB || MIB % chunk_size != 0 {
@@ -751,6 +785,9 @@ fn bridge_register(
         rejected: AtomicU64::new(0),
         last_error: Mutex::new(None),
         cache: Mutex::new(Vec::new()),
+        max_jobs,
+        jobs: Mutex::new(0),
+        jobs_cv: Condvar::new(),
     });
     links().lock().unwrap().insert(token.clone(), link);
     Ok(token)
@@ -895,6 +932,7 @@ mod tests {
             requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
             last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
+            max_jobs: 0, jobs: Mutex::new(0), jobs_cv: Condvar::new(),
         };
         for i in 0..(CACHE_SLOTS as u64 + 3) {
             l.cache_put(i * 4096, Arc::new(vec![i as u8]));
