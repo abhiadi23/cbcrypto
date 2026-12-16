@@ -57,8 +57,10 @@ struct Link {
     cache: Mutex<Vec<(u64, Arc<Vec<u8>>)>>,
     /// most engine jobs this one link may run at once (0 = only the global limit applies)
     max_jobs: usize,
-    jobs: Mutex<usize>,
+    jobs: Mutex<JobSlots>,
     jobs_cv: Condvar,
+    /// ticket numbers for requests that ask for the same offset (a retry of a block)
+    ticket: AtomicU64,
     /// set when the link is removed: nobody wants its bytes any more, so no new job starts and a running one stops
     gone: AtomicBool,
 }
@@ -75,6 +77,15 @@ impl Link {
             v.remove(0);
         }
     }
+}
+
+/// Job slots of one link. Requests that wait for a slot are served lowest offset first: the client writes its file in
+/// order, so the block at the head of the line must never be overtaken by blocks far ahead of it (an unordered wake-up
+/// let the head block starve while later blocks piled up in the client's RAM and the speed fell to one job).
+#[derive(Default)]
+struct JobSlots {
+    used: usize,
+    waiting: std::collections::BTreeSet<(u64, u64)>,
 }
 
 /// counts a request as active for the lifetime of the guard (peak concurrency is what proves a downloader is multi-threaded)
@@ -108,8 +119,8 @@ impl Drop for Permit {
         *self.l.used.lock().unwrap() -= 1;
         self.l.cv.notify_one();
         if let Some(link) = self.link.take() {
-            *link.jobs.lock().unwrap() -= 1;
-            link.jobs_cv.notify_one();
+            link.jobs.lock().unwrap().used -= 1;
+            link.jobs_cv.notify_all();
         }
     }
 }
@@ -123,23 +134,32 @@ fn limiter() -> &'static Limiter {
 /// longest an HTTP request waits for a free job slot before it is told to come back (503)
 fn job_wait() -> Duration {
     static W: OnceLock<Duration> = OnceLock::new();
-    *W.get_or_init(|| Duration::from_millis(std::env::var("CBCRYPTO_BRIDGE_JOB_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)))
+    *W.get_or_init(|| Duration::from_millis(std::env::var("CBCRYPTO_BRIDGE_JOB_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000)))
 }
 
 /// Take a slot of the link first (its `max_jobs`, so one download's many HTTP threads share its few Telegram
 /// connections), then one of the process-wide slots. Both are given back when the permit drops.
-fn acquire(wait: Duration, link: &Arc<Link>) -> Option<Permit> {
+fn acquire(wait: Duration, link: &Arc<Link>, order: u64) -> Option<Permit> {
     let deadline = Instant::now() + wait;
     if link.max_jobs > 0 {
-        let mut n = link.jobs.lock().unwrap();
-        while *n >= link.max_jobs {
+        let me = (order, link.ticket.fetch_add(1, Ordering::Relaxed));
+        let mut st = link.jobs.lock().unwrap();
+        st.waiting.insert(me);
+        loop {
+            if st.used < link.max_jobs && st.waiting.iter().next() == Some(&me) {
+                break;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                st.waiting.remove(&me);
+                link.jobs_cv.notify_all(); // the next one in line may be at the head now
                 return None;
             }
-            n = link.jobs_cv.wait_timeout(n, left).unwrap().0;
+            st = link.jobs_cv.wait_timeout(st, left).unwrap().0;
         }
-        *n += 1;
+        st.waiting.remove(&me);
+        st.used += 1;
+        link.jobs_cv.notify_all(); // a free slot may serve the next waiter as well
     }
     let held = (link.max_jobs > 0).then(|| link.clone());
     let l = limiter();
@@ -149,8 +169,8 @@ fn acquire(wait: Duration, link: &Arc<Link>) -> Option<Permit> {
         if left.is_zero() {
             drop(used);
             if let Some(link) = held {
-                *link.jobs.lock().unwrap() -= 1;
-                link.jobs_cv.notify_one();
+                link.jobs.lock().unwrap().used -= 1;
+                link.jobs_cv.notify_all();
             }
             return None;
         }
@@ -436,7 +456,7 @@ fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, statu
         job_first = first + chunk;
     }
 
-    let Some(permit) = acquire(job_wait(), link) else {
+    let Some(permit) = acquire(job_wait(), link, job_first) else {
         link.rejected.fetch_add(1, Ordering::Relaxed);
         if sent_head {
             return Ok(Body::Cut);
@@ -797,8 +817,9 @@ fn bridge_register(
         last_error: Mutex::new(None),
         cache: Mutex::new(Vec::new()),
         max_jobs,
-        jobs: Mutex::new(0),
+        jobs: Mutex::new(JobSlots::default()),
         jobs_cv: Condvar::new(),
+        ticket: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
     links().lock().unwrap().insert(token.clone(), link);
@@ -948,7 +969,7 @@ mod tests {
             requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
             last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
-            max_jobs: 0, jobs: Mutex::new(0), jobs_cv: Condvar::new(), gone: AtomicBool::new(false),
+            max_jobs: 0, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), ticket: AtomicU64::new(0), gone: AtomicBool::new(false),
         };
         for i in 0..(CACHE_SLOTS as u64 + 3) {
             l.cache_put(i * 4096, Arc::new(vec![i as u8]));
@@ -958,6 +979,60 @@ mod tests {
         l.cache_put(5 * 4096, Arc::new(vec![99]));                                  // same offset: replaced, not duplicated
         assert_eq!(*l.cache_get(5 * 4096).unwrap(), vec![99]);
         assert_eq!(l.cache.lock().unwrap().len(), CACHE_SLOTS);
+    }
+
+
+    fn test_link(max_jobs: usize) -> Arc<Link> {
+        Arc::new(Link {
+            params: Mutex::new(NativeParams {
+                conn: ConnCfg { host: String::new(), port: 0, auth_key: vec![], auth_key_id: vec![], salt: 0, init_prefix: vec![], time_offset: 0.0, recv_buf: 0, read_timeout: Duration::from_secs(1) },
+                req_prefix: vec![], inflight: 1, max_reconnects: 0, connections: 1, paced: false, rate: 1.0, burst: 1.0, ceiling: 1.0, step: 1.0,
+                growth: 1.0, slow_start_cap: 1.0, floor: 1.0, burst_credit: 0.0, sustain: 0.0, flood_each_cap: 1.0, flood_total_cap: 1.0, pool: 1,
+            }),
+            size: 100, chunk: 4096, name: String::new(), mime: String::new(), window: 0, etag: String::new(),
+            requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
+            last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
+            max_jobs, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), ticket: AtomicU64::new(0), gone: AtomicBool::new(false),
+        })
+    }
+
+    /// The client writes its file in order: when several block requests wait for a slot, the one for the lowest offset
+    /// goes first, whatever order they arrived or woke up in.
+    #[test]
+    fn waiting_requests_get_a_slot_lowest_offset_first() {
+        let link = test_link(1);
+        let first = acquire(Duration::from_secs(10), &link, 0).expect("free slot");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for off in [30u64, 10, 40, 20] {
+            let (l, o) = (link.clone(), order.clone());
+            handles.push(std::thread::spawn(move || {
+                let permit = acquire(Duration::from_secs(10), &l, off).expect("slot in time");
+                o.lock().unwrap().push(off);
+                std::thread::sleep(Duration::from_millis(15));
+                drop(permit);
+            }));
+            std::thread::sleep(Duration::from_millis(30)); // all four are waiting before the slot is freed
+        }
+        drop(first);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![10, 20, 30, 40]);
+        assert_eq!(link.jobs.lock().unwrap().used, 0);
+        assert!(link.jobs.lock().unwrap().waiting.is_empty());
+    }
+
+    /// A request that gives up (timeout) must leave the line, or it would block everyone behind it.
+    #[test]
+    fn a_request_that_times_out_leaves_the_line() {
+        let link = test_link(1);
+        let held = acquire(Duration::from_secs(10), &link, 0).expect("free slot");
+        assert!(acquire(Duration::from_millis(50), &link, 5).is_none());
+        assert!(link.jobs.lock().unwrap().waiting.is_empty());
+        drop(held);
+        assert!(acquire(Duration::from_secs(1), &link, 9).is_some());
     }
 
     #[test]
