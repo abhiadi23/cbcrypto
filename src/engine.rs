@@ -10,16 +10,17 @@
 //! valid auth key; it does not do the auth-key handshake, proxies, or CDN downloads
 //! (a CDN redirect is reported to Python, which falls back to its own path).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 
+use crate::pacer::{Pacer, PacerCfg};
 use crate::{ctr_apply, pack_fill, packed_len, parse_plain, unpack_core};
 
 pyo3::create_exception!(cbcrypto, CoreError, pyo3::exceptions::PyException);
@@ -74,7 +75,11 @@ fn dbg_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("CBCRYPTO_DEBUG").is_some())
 }
 macro_rules! dbg_log {
-    ($($a:tt)*) => { if dbg_on() { eprintln!("[cbcrypto {:?}] {}", std::thread::current().id(), format!($($a)*)); } };
+    ($($a:tt)*) => { if dbg_on() { eprintln!("[cbcrypto {:?} {}ms] {}", std::thread::current().id(), dbg_ms(), format!($($a)*)); } };
+}
+fn dbg_ms() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
 }
 
 fn ioerr(e: std::io::Error) -> EngineError {
@@ -183,128 +188,7 @@ fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<
     Ok(())
 }
 
-// ------------------------------------------------------------------ pacer
-
-/// Port of the Python `AdaptiveBucket` (token bucket + slow start + additive increase,
-/// multiplicative decrease), shared by all connections of one transfer.
-pub struct Pacer {
-    st: Mutex<PacerSt>,
-}
-
-struct PacerSt {
-    rate: f64,
-    burst: f64,
-    tokens: f64,
-    last_refill: Instant,
-    ceiling: f64,
-    floor: f64,
-    step: f64,
-    backoff: f64,
-    growth: f64,
-    ss_cap: f64,
-    slow_start: bool,
-    last_up: Instant,
-    last_down: Option<Instant>,
-}
-
-pub struct PacerCfg {
-    pub rate: f64,
-    pub burst: f64,
-    pub ceiling: f64,
-    pub step: f64,
-    pub growth: f64,
-    pub slow_start_cap: f64,
-}
-
-impl Pacer {
-    pub fn new(c: &PacerCfg) -> Self {
-        let now = Instant::now();
-        let ss_cap = c.slow_start_cap.min(c.ceiling);
-        Pacer {
-            st: Mutex::new(PacerSt {
-                rate: c.rate,
-                burst: c.burst,
-                tokens: c.burst,
-                last_refill: now,
-                ceiling: c.ceiling,
-                floor: 1.0,
-                step: c.step,
-                backoff: 0.85,
-                growth: c.growth,
-                ss_cap,
-                slow_start: c.growth > 1.0 && c.rate < ss_cap,
-                last_up: now,
-                last_down: None,
-            }),
-        }
-    }
-
-    fn refill(s: &mut PacerSt) {
-        let now = Instant::now();
-        let el = now.duration_since(s.last_refill).as_secs_f64();
-        s.tokens = s.burst.min(s.tokens + el * s.rate);
-        s.last_refill = now;
-    }
-
-    /// Block until one request may be sent. False if the transfer was cancelled meanwhile.
-    pub fn acquire(&self, cancel: &AtomicBool) -> bool {
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            let wait = {
-                let mut s = self.st.lock().unwrap();
-                Self::refill(&mut s);
-                if s.tokens >= 1.0 {
-                    s.tokens -= 1.0;
-                    return true;
-                }
-                (1.0 - s.tokens) / s.rate.max(0.001)
-            };
-            std::thread::sleep(Duration::from_secs_f64(wait.min(0.05)));
-        }
-    }
-
-    pub fn on_success(&self) {
-        let mut s = self.st.lock().unwrap();
-        let now = Instant::now();
-        if s.slow_start {
-            if now.duration_since(s.last_up).as_secs_f64() >= 0.25 {
-                s.last_up = now;
-                Self::refill(&mut s);
-                let nr = (s.rate * s.growth).min(s.ss_cap);
-                if nr >= s.ss_cap {
-                    s.slow_start = false;
-                }
-                s.rate = nr;
-            }
-            return;
-        }
-        let down_ok = s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 2.0);
-        if now.duration_since(s.last_up).as_secs_f64() >= 1.0 && down_ok {
-            s.last_up = now;
-            Self::refill(&mut s);
-            s.rate = (s.rate + s.step).min(s.ceiling);
-        }
-    }
-
-    pub fn on_flood(&self) {
-        let mut s = self.st.lock().unwrap();
-        let now = Instant::now();
-        if s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 1.0) {
-            s.last_down = Some(now);
-            s.last_up = now;
-            Self::refill(&mut s);
-            if s.slow_start {
-                s.slow_start = false;
-                s.rate = (s.rate * 0.5).max(s.floor);
-            } else {
-                s.rate = (s.rate * s.backoff).max(s.floor);
-            }
-        }
-    }
-
-}
+// (the adaptive pacer lives in `pacer.rs`)
 
 // ------------------------------------------------------------------ MTProto connection
 
@@ -663,7 +547,7 @@ struct Shared {
     next: AtomicUsize,
     total: usize,
     retry: Mutex<VecDeque<usize>>,
-    pacer: Option<Pacer>,
+    pacer: Option<Arc<Pacer>>,
     flood_slept: Mutex<f64>,
     server_errs: AtomicUsize,
     completed: AtomicUsize,
@@ -672,7 +556,9 @@ struct Shared {
     stall_limit: Duration,
     flood_total_cap: f64,
     flood_each_cap: f64,
-    file: File,
+    file: Option<File>,
+    /// set for a job that hands its chunks to the caller in memory instead of writing a file
+    mem: Option<MemSink>,
     // geometry
     size: u64,
     unit: u64,
@@ -692,6 +578,15 @@ impl Shared {
     fn take(&self) -> Option<usize> {
         if let Some(i) = self.retry.lock().unwrap().pop_front() {
             return Some(i);
+        }
+        if let Some(m) = &self.mem {
+            // the caller is `window` chunks behind: hold back instead of buffering the whole file. This never
+            // blocks (a connection with requests in flight must keep reading), and it is not a stall.
+            let nxt = self.next.load(Ordering::SeqCst);
+            if nxt < self.total && nxt >= m.consumed.load(Ordering::SeqCst) + m.window_chunks {
+                *self.last_progress.lock().unwrap() = Instant::now();
+                return None;
+            }
         }
         let i = self.next.fetch_add(1, Ordering::SeqCst);
         (i < self.total).then_some(i)
@@ -758,7 +653,8 @@ fn build_request(sh: &Shared, cfg: &TransferCfg, idx: usize) -> Res<Vec<u8>> {
         Mode::Upload => {
             let len = (sh.size - off).min(sh.unit) as usize;
             let mut data = vec![0u8; len];
-            read_exact_at(&sh.file, &mut data, off).map_err(ioerr)?;
+            let f = sh.file.as_ref().ok_or_else(|| EngineError::Protocol("no file to read from".into()))?;
+            read_exact_at(f, &mut data, off).map_err(ioerr)?;
             let mut b = Vec::with_capacity(len + 40);
             b.extend_from_slice(&(if cfg.is_big { SAVE_BIG_FILE_PART } else { SAVE_FILE_PART }).to_le_bytes());
             b.extend_from_slice(&cfg.file_id.to_le_bytes());
@@ -809,6 +705,12 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
             }
         }
         if inflight.is_empty() {
+            // a memory job shares its connections with other jobs: once every chunk is taken and none is waiting for a
+            // retry, this connection has nothing left to do and goes back to the pool (a connection that fails
+            // hands its chunks to itself, after it reconnected, so nobody else has to wait for it)
+            if sh.mem.is_some() && sh.next.load(Ordering::SeqCst) >= sh.total && sh.retry.lock().unwrap().is_empty() {
+                return Ok(());
+            }
             // nothing queued and nothing in flight here: only finish when EVERY chunk is done,
             // another connection may still fail and hand its chunks back to the queue
             if sh.completed.load(Ordering::SeqCst) >= sh.remaining {
@@ -838,7 +740,14 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
                             fatal = Some(EngineError::Protocol(format!("short chunk: got {} of {} bytes at offset {}", data.len(), expect, off)));
                             return Ok(());
                         }
-                        write_all_at(&sh.file, &data[..expect], off).map_err(ioerr)?;
+                        match (&sh.mem, &sh.file) {
+                            (Some(m), _) => m.put(idx, data[..expect].to_vec()),
+                            (None, Some(f)) => write_all_at(f, &data[..expect], off).map_err(ioerr)?,
+                            (None, None) => {
+                                fatal = Some(EngineError::Protocol("no place to put the data".into()));
+                                return Ok(());
+                            }
+                        }
                         sh.done_bytes.fetch_add(expect as u64, Ordering::Relaxed);
                         { sh.completed.fetch_add(1, Ordering::SeqCst); *sh.last_progress.lock().unwrap() = Instant::now(); }
                         if let Some(p) = &sh.pacer {
@@ -869,7 +778,7 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
                             } else {
                                 *slept += secs;
                                 if let Some(p) = &sh.pacer {
-                                    p.on_flood();
+                                    p.on_flood_wait(secs);
                                 }
                                 acts.push(Act(idx, secs));
                             }
@@ -997,6 +906,368 @@ fn worker(sh: Arc<Shared>, cfg: TransferCfg) {
     sh.active.fetch_sub(1, Ordering::SeqCst);
 }
 
+// ------------------------------------------------------------------ in-memory jobs (the HTTP bridge)
+
+/// Where a job's chunks wait for the caller: filled by the workers in any order, drained in order.
+struct MemSink {
+    slots: Mutex<BTreeMap<usize, Vec<u8>>>,
+    cv: Condvar,
+    /// chunks already handed to the caller (they are numbered from 0 within the job)
+    consumed: AtomicUsize,
+    /// how far ahead of the caller the workers may fetch
+    window_chunks: usize,
+}
+
+impl MemSink {
+    fn put(&self, idx: usize, data: Vec<u8>) {
+        self.slots.lock().unwrap().insert(idx, data);
+        self.cv.notify_all();
+    }
+}
+
+/// Everything a job needs to talk to Telegram; one per registered file, cloned for each job.
+#[derive(Clone)]
+pub struct NativeParams {
+    pub conn: ConnCfg,
+    pub req_prefix: Vec<u8>,
+    pub inflight: usize,
+    pub max_reconnects: u32,
+    pub connections: usize,
+    pub paced: bool,
+    pub rate: f64,
+    pub burst: f64,
+    pub ceiling: f64,
+    pub step: f64,
+    pub growth: f64,
+    pub slow_start_cap: f64,
+    pub floor: f64,
+    pub burst_credit: f64,
+    pub sustain: f64,
+    pub flood_each_cap: f64,
+    pub flood_total_cap: f64,
+    /// connections the whole link may hold open at once: the connections of one job times the jobs that run together
+    pub pool: usize,
+}
+
+/// One pacer per account and DC, shared by every job. Telegram judges the request rate of the account, not of one
+/// HTTP request: a fresh pacer per range request would slow-start from scratch every time and forget every flood.
+fn shared_pacer(p: &NativeParams) -> Option<Arc<Pacer>> {
+    static POOL: OnceLock<Mutex<HashMap<(String, u16, Vec<u8>), Arc<Pacer>>>> = OnceLock::new();
+    if !p.paced {
+        return None;
+    }
+    let key = (p.conn.host.clone(), p.conn.port, p.conn.auth_key_id.clone());
+    let mut pool = POOL.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    let pacer = pool
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new(Pacer::new(&PacerCfg {
+                rate: p.rate,
+                burst: p.burst,
+                ceiling: p.ceiling,
+                step: p.step,
+                growth: p.growth,
+                slow_start_cap: p.slow_start_cap,
+                hard_floor: p.floor,
+                burst_credit: p.burst_credit,
+                sustain: p.sustain,
+            }))
+        })
+        .clone();
+    pacer.lift_to_dip_level();
+    Some(pacer)
+}
+
+/// Warm Telegram connections shared by the jobs of one account and DC. Telegram answers a crowd of sockets with
+/// resets, and every new socket costs a handshake: a download client that runs 30 HTTP threads must end up on a
+/// handful of connections, not 30.
+struct ConnPool {
+    st: Mutex<PoolSt>,
+    cv: Condvar,
+}
+struct PoolSt {
+    idle: Vec<(Conn, Instant)>,
+    /// connections that exist: idle ones plus the ones leased to a worker
+    open: usize,
+    cap: usize,
+}
+/// an idle connection older than this may have been closed by the server: do not trust it
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+type PoolKey = (String, u16, Vec<u8>);
+fn pool_key(c: &ConnCfg) -> PoolKey {
+    (c.host.clone(), c.port, c.auth_key_id.clone())
+}
+
+fn conn_pool(p: &NativeParams) -> Arc<ConnPool> {
+    static POOLS: OnceLock<Mutex<HashMap<PoolKey, Arc<ConnPool>>>> = OnceLock::new();
+    let mut m = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    let pool = m
+        .entry(pool_key(&p.conn))
+        .or_insert_with(|| Arc::new(ConnPool { st: Mutex::new(PoolSt { idle: Vec::new(), open: 0, cap: 1 }), cv: Condvar::new() }))
+        .clone();
+    {
+        let mut st = pool.st.lock().unwrap();
+        st.cap = st.cap.max(p.pool.max(p.connections).max(1));
+    }
+    pool
+}
+
+/// A connection on loan from the pool. Dropping it closes the connection; `give_back` keeps it warm.
+struct Lease {
+    pool: Arc<ConnPool>,
+    conn: Option<Conn>,
+}
+impl Lease {
+    fn conn(&mut self) -> &mut Conn {
+        self.conn.as_mut().expect("lease holds a connection")
+    }
+    fn give_back(mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool.st.lock().unwrap().idle.push((c, Instant::now()));
+            self.pool.cv.notify_one();
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.conn.is_some() {
+            self.conn = None; // closes the socket
+            self.pool.st.lock().unwrap().open -= 1;
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+impl ConnPool {
+    /// A warm connection if there is one, a new one while below the cap, otherwise wait for one to come back.
+    fn checkout(self: &Arc<Self>, cfg: &ConnCfg, cancel: &AtomicBool) -> Res<Lease> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let mut st = self.st.lock().unwrap();
+            let now = Instant::now();
+            let before = st.idle.len();
+            st.idle.retain(|(_, since)| now.duration_since(*since) < POOL_IDLE_TTL);
+            st.open -= before - st.idle.len();
+            if let Some((c, _)) = st.idle.pop() {
+                return Ok(Lease { pool: self.clone(), conn: Some(c) });
+            }
+            if st.open < st.cap {
+                st.open += 1;
+                drop(st);
+                return match Conn::connect(cfg) {
+                    Ok(c) => Ok(Lease { pool: self.clone(), conn: Some(c) }),
+                    Err(e) => {
+                        self.st.lock().unwrap().open -= 1;
+                        self.cv.notify_one();
+                        Err(e)
+                    }
+                };
+            }
+            let _ = self.cv.wait_timeout(st, Duration::from_millis(20)).unwrap();
+        }
+    }
+}
+
+/// `worker`, but its connections come from (and go back to) the shared pool.
+fn native_worker(sh: Arc<Shared>, cfg: TransferCfg, pool: Arc<ConnPool>) {
+    let mut inflight: HashMap<i64, usize> = HashMap::new();
+    let mut failures = 0u32;
+    loop {
+        if sh.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if inflight.is_empty() && sh.next.load(Ordering::SeqCst) >= sh.total && sh.retry.lock().unwrap().is_empty() {
+            break; // every chunk is taken: do not borrow a connection for nothing
+        }
+        let mut lease = match pool.checkout(&cfg.conn, &sh.cancel) {
+            Ok(l) => l,
+            Err(EngineError::Cancelled) => break,
+            Err(e) => {
+                failures += 1;
+                if failures > cfg.max_reconnects {
+                    sh.fail(e);
+                    break;
+                }
+                if !sh.sleep_cancellable(0.5 * failures as f64) {
+                    break;
+                }
+                continue;
+            }
+        };
+        match run_session(&sh, &cfg, lease.conn(), &mut inflight) {
+            Ok(()) => {
+                let _ = lease.conn().flush_acks(true);
+                lease.give_back();
+                break;
+            }
+            // dropping the lease closes the socket: answers to what is still in flight would confuse its next user
+            Err(EngineError::Cancelled) => break,
+            Err(e @ (EngineError::Io(_) | EngineError::Timeout(_))) => {
+                dbg_log!("native worker reconnecting after: {e:?}");
+                for (_, idx) in inflight.drain() {
+                    sh.requeue(idx);
+                }
+                drop(lease);
+                failures += 1;
+                if failures > cfg.max_reconnects {
+                    sh.fail(e);
+                    break;
+                }
+                if !sh.sleep_cancellable(0.5 * failures as f64) {
+                    break;
+                }
+            }
+            Err(e) => {
+                sh.fail(e);
+                break;
+            }
+        }
+    }
+    dbg_log!("native worker exit (completed {}/{}, err {:?})", sh.completed.load(Ordering::SeqCst), sh.remaining, sh.err.lock().unwrap().is_some());
+    sh.active.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// A running download of the chunks `[first, end]` of one file whose plain bytes are handed over in order.
+pub struct NativeJob {
+    sh: Arc<Shared>,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl NativeJob {
+    /// Up to `max` chunks that are next in line, waiting at most `wait` for the first one. Empty = none yet.
+    pub fn take_ready(&self, max: usize, wait: Duration) -> Vec<Vec<u8>> {
+        let Some(m) = &self.sh.mem else { return Vec::new() };
+        let deadline = Instant::now() + wait;
+        let mut slots = m.slots.lock().unwrap();
+        loop {
+            let next = m.consumed.load(Ordering::SeqCst);
+            if slots.contains_key(&next) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline || self.sh.cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            slots = m.cv.wait_timeout(slots, deadline - now).unwrap().0;
+        }
+        let mut out = Vec::new();
+        let mut next = m.consumed.load(Ordering::SeqCst);
+        while out.len() < max {
+            match slots.remove(&next) {
+                Some(v) => {
+                    out.push(v);
+                    next += 1;
+                }
+                None => break,
+            }
+        }
+        m.consumed.store(next, Ordering::SeqCst);
+        out
+    }
+
+    /// true while any worker is still fetching
+    pub fn running(&self) -> bool {
+        self.sh.active.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn error(&self) -> Option<EngineError> {
+        self.sh.err.lock().unwrap().clone()
+    }
+
+    /// Ask the workers to stop; does not wait for them.
+    pub fn cancel(&self) {
+        self.sh.cancel.store(true, Ordering::SeqCst);
+        if let Some(m) = &self.sh.mem {
+            m.cv.notify_all();
+        }
+    }
+
+    /// Wait for the workers to end (they are done, or cancelled and out of their socket read).
+    pub fn finish(&self) {
+        let handles: Vec<_> = self.handles.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for NativeJob {
+    fn drop(&mut self) {
+        self.sh.cancel.store(true, Ordering::SeqCst); // a job nobody reads any more must not keep fetching
+    }
+}
+
+/// Start fetching the chunks that cover `[first, end]` (`first` is chunk aligned, `end` inclusive) of a file of
+/// `size` bytes, keeping at most `window` bytes ahead of whoever reads them.
+pub fn start_native(p: &NativeParams, size: u64, chunk: u64, first: u64, end: u64, window: u64) -> Result<NativeJob, EngineError> {
+    if chunk == 0 || first % chunk != 0 || first > end || end >= size {
+        return Err(EngineError::Protocol(format!("bad range {first}..={end} of {size} bytes (chunk {chunk})")));
+    }
+    let total = (end / chunk - first / chunk + 1) as usize;
+    dbg_log!("start_native {first}..={end} total={total} conns={}", p.connections);
+    let window_chunks = ((window / chunk) as usize).max(2);
+    let cfg = TransferCfg {
+        conn: p.conn.clone(),
+        mode: Mode::Download,
+        inflight: p.inflight.max(1),
+        max_reconnects: p.max_reconnects,
+        req_prefix: p.req_prefix.clone(),
+        file_id: 0,
+        is_big: false,
+        total_parts: 0,
+    };
+    let sh = Arc::new(Shared {
+        cancel: AtomicBool::new(false),
+        err: Mutex::new(None),
+        done_bytes: AtomicU64::new(0),
+        active: AtomicUsize::new(0),
+        next: AtomicUsize::new(0),
+        total,
+        retry: Mutex::new(VecDeque::new()),
+        pacer: shared_pacer(p),
+        flood_slept: Mutex::new(0.0),
+        server_errs: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
+        remaining: total,
+        last_progress: Mutex::new(Instant::now()),
+        stall_limit: Duration::from_secs_f64((p.conn.read_timeout.as_secs_f64() * 2.0 + p.flood_each_cap + 5.0).max(10.0)),
+        flood_total_cap: p.flood_total_cap,
+        flood_each_cap: p.flood_each_cap,
+        file: None,
+        mem: Some(MemSink {
+            slots: Mutex::new(BTreeMap::new()),
+            cv: Condvar::new(),
+            consumed: AtomicUsize::new(0),
+            window_chunks,
+        }),
+        size,
+        unit: chunk,
+        start: first,
+    });
+    let n = p.connections.max(1).min(total);
+    sh.active.store(n, Ordering::SeqCst);
+    let pool = conn_pool(p);
+    let mut handles = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (s, c, pl) = (sh.clone(), cfg.clone(), pool.clone());
+        match std::thread::Builder::new().name("cbcrypto-native".into()).spawn(move || native_worker(s, c, pl)) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                // this worker never ran: take it out of the count, or `running()` would stay true forever
+                sh.active.fetch_sub(1, Ordering::SeqCst);
+                if handles.is_empty() {
+                    sh.cancel.store(true, Ordering::SeqCst);
+                    return Err(EngineError::Io(format!("cannot start a worker thread: {e}")));
+                }
+            }
+        }
+    }
+    Ok(NativeJob { sh, handles: Mutex::new(handles) })
+}
+
 // ------------------------------------------------------------------ python entry points
 
 #[allow(clippy::too_many_arguments)]
@@ -1023,7 +1294,7 @@ fn run_transfer(
         next: AtomicUsize::new(first_unit),
         total: total_units,
         retry: Mutex::new(VecDeque::new()),
-        pacer: pacer.as_ref().map(Pacer::new),
+        pacer: pacer.as_ref().map(|c| Arc::new(Pacer::new(c))),
         flood_slept: Mutex::new(0.0),
         server_errs: AtomicUsize::new(0),
         completed: AtomicUsize::new(0),
@@ -1032,7 +1303,8 @@ fn run_transfer(
         stall_limit: Duration::from_secs_f64((cfg.conn.read_timeout.as_secs_f64() * 2.0 + flood_each_cap + 5.0).max(10.0)),
         flood_total_cap,
         flood_each_cap,
-        file,
+        file: Some(file),
+        mem: None,
         size,
         unit,
         start,
@@ -1097,8 +1369,9 @@ fn run_transfer(
     Ok(done)
 }
 
-fn pacer_cfg(paced: bool, rate: f64, burst: f64, ceiling: f64, step: f64, growth: f64, cap: f64) -> Option<PacerCfg> {
-    paced.then_some(PacerCfg { rate, burst, ceiling, step, growth, slow_start_cap: cap })
+#[allow(clippy::too_many_arguments)]
+fn pacer_cfg(paced: bool, rate: f64, burst: f64, ceiling: f64, step: f64, growth: f64, cap: f64, floor: f64, burst_credit: f64, sustain: f64) -> Option<PacerCfg> {
+    paced.then_some(PacerCfg { rate, burst, ceiling, step, growth, slow_start_cap: cap, hard_floor: floor, burst_credit, sustain })
 }
 
 #[pyfunction]
@@ -1106,7 +1379,7 @@ fn pacer_cfg(paced: bool, rate: f64, burst: f64, ceiling: f64, step: f64, growth
                     start_offset=0, chunk_size=1048576, connections=5, inflight=3, paced=true,
                     rate=8.0, burst=8.0, ceiling=150.0, step=0.5, growth=1.5, slow_start_cap=40.0,
                     progress=None, time_offset=0.0, recv_buffer=0, read_timeout=30.0,
-                    flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5))]
+                    flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5, floor=1.0, burst_credit=0.0, sustain=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn download(
     py: Python<'_>,
@@ -1137,6 +1410,9 @@ fn download(
     flood_each_cap: f64,
     flood_total_cap: f64,
     max_reconnects: u32,
+    floor: f64,
+    burst_credit: f64,
+    sustain: f64,
 ) -> PyResult<u64> {
     check_common(&auth_key, &auth_key_id, chunk_size)?;
     if start_offset % chunk_size != 0 || start_offset >= file_size {
@@ -1159,7 +1435,7 @@ fn download(
     };
     run_transfer(
         py, cfg, file, file_size, chunk_size, start_offset, total, 0, connections,
-        pacer_cfg(paced, rate, burst, ceiling, step, growth, slow_start_cap),
+        pacer_cfg(paced, rate, burst, ceiling, step, growth, slow_start_cap, floor, burst_credit, sustain),
         flood_each_cap, flood_total_cap, progress,
     )
 }
@@ -1169,7 +1445,7 @@ fn download(
                     part_size=524288, start_part=0, is_big=true, connections=5, inflight=3, paced=true,
                     rate=32.0, burst=16.0, ceiling=300.0, step=1.0, growth=1.5, slow_start_cap=80.0,
                     progress=None, time_offset=0.0, recv_buffer=0, read_timeout=30.0,
-                    flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5))]
+                    flood_each_cap=30.0, flood_total_cap=300.0, max_reconnects=5, floor=1.0, burst_credit=0.0, sustain=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn upload(
     py: Python<'_>,
@@ -1201,6 +1477,9 @@ fn upload(
     flood_each_cap: f64,
     flood_total_cap: f64,
     max_reconnects: u32,
+    floor: f64,
+    burst_credit: f64,
+    sustain: f64,
 ) -> PyResult<u64> {
     check_common(&auth_key, &auth_key_id, part_size)?;
     let total_parts = file_size.div_ceil(part_size) as usize;
@@ -1223,7 +1502,7 @@ fn upload(
     };
     run_transfer(
         py, cfg, file, file_size, part_size, 0, total_parts, start_part, connections,
-        pacer_cfg(paced, rate, burst, ceiling, step, growth, slow_start_cap),
+        pacer_cfg(paced, rate, burst, ceiling, step, growth, slow_start_cap, floor, burst_credit, sustain),
         flood_each_cap, flood_total_cap, progress,
     )
 }

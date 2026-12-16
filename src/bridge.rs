@@ -59,6 +59,8 @@ struct Link {
     max_jobs: usize,
     jobs: Mutex<usize>,
     jobs_cv: Condvar,
+    /// set when the link is removed: nobody wants its bytes any more, so no new job starts and a running one stops
+    gone: AtomicBool,
 }
 
 impl Link {
@@ -442,6 +444,10 @@ fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, statu
         simple(s, 503, "busy, retry", keep, &[("Retry-After", "1".to_string())])?;
         return Ok(Body::Done);
     };
+    if link.gone.load(Ordering::SeqCst) {
+        drop(permit); // the link was removed while this request waited for a slot
+        return Ok(Body::Cut);
+    }
     let params = link.params.lock().unwrap().clone();
     // enough read-ahead to keep every request of the pipeline busy, never more than the link's window
     let pipeline = ((params.connections * params.inflight) as u64 + 2) * chunk;
@@ -463,6 +469,10 @@ fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, statu
     let mut outcome = Body::Done;
 
     while remaining > 0 {
+        if link.gone.load(Ordering::SeqCst) {
+            outcome = Body::Cut;
+            break;
+        }
         let mut parts = job.take_ready(8, Duration::from_millis(25));
         if parts.is_empty() && !job.running() {
             // the engine stopped: take whatever landed after the last look, and only if nothing did it failed
@@ -766,6 +776,7 @@ fn bridge_register(
         sustain,
         flood_each_cap,
         flood_total_cap,
+        pool: connections.max(1) * max_jobs.max(1),
     };
     let link = Arc::new(Link {
         params: Mutex::new(params),
@@ -788,6 +799,7 @@ fn bridge_register(
         max_jobs,
         jobs: Mutex::new(0),
         jobs_cv: Condvar::new(),
+        gone: AtomicBool::new(false),
     });
     links().lock().unwrap().insert(token.clone(), link);
     Ok(token)
@@ -862,7 +874,11 @@ fn bridge_jobs() -> (usize, usize) {
 
 #[pyfunction]
 fn bridge_remove(token: &str) -> bool {
-    links().lock().unwrap().remove(token).is_some()
+    let link = links().lock().unwrap().remove(token);
+    if let Some(l) = &link {
+        l.gone.store(true, Ordering::SeqCst);
+    }
+    link.is_some()
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -926,13 +942,13 @@ mod tests {
             params: Mutex::new(NativeParams {
                 conn: ConnCfg { host: String::new(), port: 0, auth_key: vec![], auth_key_id: vec![], salt: 0, init_prefix: vec![], time_offset: 0.0, recv_buf: 0, read_timeout: Duration::from_secs(1) },
                 req_prefix: vec![], inflight: 1, max_reconnects: 0, connections: 1, paced: false, rate: 1.0, burst: 1.0, ceiling: 1.0, step: 1.0,
-                growth: 1.0, slow_start_cap: 1.0, floor: 1.0, burst_credit: 0.0, sustain: 0.0, flood_each_cap: 1.0, flood_total_cap: 1.0,
+                growth: 1.0, slow_start_cap: 1.0, floor: 1.0, burst_credit: 0.0, sustain: 0.0, flood_each_cap: 1.0, flood_total_cap: 1.0, pool: 1,
             }),
             size: 100, chunk: 4096, name: String::new(), mime: String::new(), window: 0, etag: String::new(),
             requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
             last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
-            max_jobs: 0, jobs: Mutex::new(0), jobs_cv: Condvar::new(),
+            max_jobs: 0, jobs: Mutex::new(0), jobs_cv: Condvar::new(), gone: AtomicBool::new(false),
         };
         for i in 0..(CACHE_SLOTS as u64 + 3) {
             l.cache_put(i * 4096, Arc::new(vec![i as u8]));
