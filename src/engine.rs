@@ -679,12 +679,44 @@ fn send_chunk(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, idx: usize) -> Res<i
 
 /// One connected session's work loop. Returns Ok when there is nothing left to do.
 fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut HashMap<i64, usize>) -> Res<()> {
+    let mut delayed: Vec<(Instant, usize)> = Vec::new();
+    let result = session_loop(sh, cfg, c, inflight, &mut delayed);
+    // a connection that stops early hands its waiting chunks back, like the ones still in flight
+    for (_, idx) in delayed {
+        sh.requeue(idx);
+    }
+    result
+}
+
+fn session_loop(
+    sh: &Shared,
+    cfg: &TransferCfg,
+    c: &mut Conn,
+    inflight: &mut HashMap<i64, usize>,
+    delayed: &mut Vec<(Instant, usize)>,
+) -> Res<()> {
     loop {
         if sh.cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
+        // Re-send refused chunks whose wait is over. Each chunk has its own deadline, so a whole pipeline
+        // refused at once waits once, side by side, and replies are still read in the meantime.
+        let now = Instant::now();
+        while let Some(pos) = delayed.iter().position(|d| d.0 <= now) {
+            let idx = delayed[pos].1;
+            if let Some(p) = &sh.pacer {
+                if !p.acquire(&sh.cancel) {
+                    return Err(EngineError::Cancelled);
+                }
+            }
+            let mid = send_chunk(sh, cfg, c, idx)?;
+            delayed.swap_remove(pos);
+            if let Some(old) = inflight.insert(mid, idx) {
+                sh.requeue(old);
+            }
+        }
         // fill the pipeline
-        while inflight.len() < cfg.inflight {
+        while inflight.len() + delayed.len() < cfg.inflight {
             let Some(idx) = sh.take() else { break };
             if let Some(p) = &sh.pacer {
                 if !p.acquire(&sh.cancel) {
@@ -703,6 +735,10 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
                     return Err(e);
                 }
             }
+        }
+        if inflight.is_empty() && !delayed.is_empty() {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
         }
         if inflight.is_empty() {
             // a memory job shares its connections with other jobs: once every chunk is taken and none is waiting for a
@@ -773,6 +809,7 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
                     if let Some(idx) = inflight.remove(&req) {
                         if let Some(secs) = parse_flood(&message) {
                             let mut slept = sh.flood_slept.lock().unwrap();
+                            eprintln!("[cbcrypto] FLOOD_WAIT {secs}s on chunk {idx}");
                             if secs > sh.flood_each_cap || *slept + secs > sh.flood_total_cap {
                                 fatal = Some(EngineError::Rpc { code, message });
                             } else {
@@ -822,26 +859,17 @@ fn run_session(sh: &Shared, cfg: &TransferCfg, c: &mut Conn, inflight: &mut Hash
         if reconnect {
             return Err(EngineError::Io("server asked for a fresh session".into()));
         }
-        let mut acts: VecDeque<Act> = acts.into();
-        while let Some(Act(idx, secs)) = acts.pop_front() {
-            let step = (|| -> Res<()> {
-                if secs > 0.0 && !sh.sleep_cancellable(secs) {
-                    return Err(EngineError::Cancelled);
-                }
-                let mid = send_chunk(sh, cfg, c, idx)?;
-                if let Some(old) = inflight.insert(mid, idx) {
-                    sh.requeue(old);
-                }
-                Ok(())
-            })();
-            if let Err(e) = step {
-                sh.requeue(idx);
-                for Act(i, _) in acts.drain(..) {
-                    sh.requeue(i);
-                }
-                return Err(e);
+        let now = Instant::now();
+        let mut resend = Vec::new();
+        for Act(idx, secs) in acts {
+            if secs > 0.0 {
+                delayed.push((now + Duration::from_secs_f64(secs), idx));
+            } else {
+                resend.push(idx);
             }
         }
+        // no wait asked for (bad salt / clock): due at once
+        delayed.extend(resend.into_iter().map(|idx| (now, idx)));
         c.flush_acks(false)?;
     }
 }
