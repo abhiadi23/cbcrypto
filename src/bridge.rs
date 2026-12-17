@@ -59,8 +59,6 @@ struct Link {
     max_jobs: usize,
     jobs: Mutex<JobSlots>,
     jobs_cv: Condvar,
-    /// ticket numbers for requests that ask for the same offset (a retry of a block)
-    ticket: AtomicU64,
     /// set when the link is removed: nobody wants its bytes any more, so no new job starts and a running one stops
     gone: AtomicBool,
 }
@@ -79,13 +77,15 @@ impl Link {
     }
 }
 
-/// Job slots of one link. Requests that wait for a slot are served lowest offset first: the client writes its file in
-/// order, so the block at the head of the line must never be overtaken by blocks far ahead of it (an unordered wake-up
-/// let the head block starve while later blocks piled up in the client's RAM and the speed fell to one job).
+/// Job slots of one link (at most `max_jobs` engine jobs, one per Telegram connection). Requests that wait for a
+/// slot are served in the order they arrived. The bridge does not look at offsets and does not sort anything: the
+/// client (N_m3u8DL-RE) fetches its blocks in parallel and puts them in order itself. Arrival order is only
+/// fairness, so that the request that has waited longest is never overtaken by newer ones.
 #[derive(Default)]
 struct JobSlots {
     used: usize,
-    waiting: std::collections::BTreeSet<(u64, u64)>,
+    next_ticket: u64,
+    waiting: std::collections::VecDeque<u64>,
 }
 
 /// counts a request as active for the lifetime of the guard (peak concurrency is what proves a downloader is multi-threaded)
@@ -139,25 +139,26 @@ fn job_wait() -> Duration {
 
 /// Take a slot of the link first (its `max_jobs`, so one download's many HTTP threads share its few Telegram
 /// connections), then one of the process-wide slots. Both are given back when the permit drops.
-fn acquire(wait: Duration, link: &Arc<Link>, order: u64) -> Option<Permit> {
+fn acquire(wait: Duration, link: &Arc<Link>) -> Option<Permit> {
     let deadline = Instant::now() + wait;
     if link.max_jobs > 0 {
-        let me = (order, link.ticket.fetch_add(1, Ordering::Relaxed));
         let mut st = link.jobs.lock().unwrap();
-        st.waiting.insert(me);
+        let me = st.next_ticket;
+        st.next_ticket += 1;
+        st.waiting.push_back(me);
         loop {
-            if st.used < link.max_jobs && st.waiting.iter().next() == Some(&me) {
+            if st.used < link.max_jobs && st.waiting.front() == Some(&me) {
                 break;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                st.waiting.remove(&me);
+                st.waiting.retain(|t| *t != me);
                 link.jobs_cv.notify_all(); // the next one in line may be at the head now
                 return None;
             }
             st = link.jobs_cv.wait_timeout(st, left).unwrap().0;
         }
-        st.waiting.remove(&me);
+        st.waiting.pop_front();
         st.used += 1;
         link.jobs_cv.notify_all(); // a free slot may serve the next waiter as well
     }
@@ -456,7 +457,7 @@ fn stream_range(s: &mut TcpStream, link: &Arc<Link>, start: u64, end: u64, statu
         job_first = first + chunk;
     }
 
-    let Some(permit) = acquire(job_wait(), link, job_first) else {
+    let Some(permit) = acquire(job_wait(), link) else {
         link.rejected.fetch_add(1, Ordering::Relaxed);
         if sent_head {
             return Ok(Body::Cut);
@@ -819,7 +820,6 @@ fn bridge_register(
         max_jobs,
         jobs: Mutex::new(JobSlots::default()),
         jobs_cv: Condvar::new(),
-        ticket: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
     links().lock().unwrap().insert(token.clone(), link);
@@ -969,7 +969,7 @@ mod tests {
             requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
             last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
-            max_jobs: 0, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), ticket: AtomicU64::new(0), gone: AtomicBool::new(false),
+            max_jobs: 0, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), gone: AtomicBool::new(false),
         };
         for i in 0..(CACHE_SLOTS as u64 + 3) {
             l.cache_put(i * 4096, Arc::new(vec![i as u8]));
@@ -993,23 +993,22 @@ mod tests {
             requests: AtomicU64::new(0), bytes: AtomicU64::new(0), engine_bytes: AtomicU64::new(0), cache_bytes: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), rejected: AtomicU64::new(0),
             last_error: Mutex::new(None), cache: Mutex::new(Vec::new()),
-            max_jobs, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), ticket: AtomicU64::new(0), gone: AtomicBool::new(false),
+            max_jobs, jobs: Mutex::new(JobSlots::default()), jobs_cv: Condvar::new(), gone: AtomicBool::new(false),
         })
     }
 
-    /// The client writes its file in order: when several block requests wait for a slot, the one for the lowest offset
-    /// goes first, whatever order they arrived or woke up in.
+    /// Waiting requests get a slot in the order they arrived, whatever their offsets are: the bridge sorts nothing.
     #[test]
-    fn waiting_requests_get_a_slot_lowest_offset_first() {
+    fn waiting_requests_get_a_slot_in_arrival_order() {
         let link = test_link(1);
-        let first = acquire(Duration::from_secs(10), &link, 0).expect("free slot");
+        let first = acquire(Duration::from_secs(10), &link).expect("free slot");
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut handles = Vec::new();
-        for off in [30u64, 10, 40, 20] {
+        for id in [3u64, 1, 4, 2] {
             let (l, o) = (link.clone(), order.clone());
             handles.push(std::thread::spawn(move || {
-                let permit = acquire(Duration::from_secs(10), &l, off).expect("slot in time");
-                o.lock().unwrap().push(off);
+                let permit = acquire(Duration::from_secs(10), &l).expect("slot in time");
+                o.lock().unwrap().push(id);
                 std::thread::sleep(Duration::from_millis(15));
                 drop(permit);
             }));
@@ -1019,20 +1018,45 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(*order.lock().unwrap(), vec![10, 20, 30, 40]);
+        assert_eq!(*order.lock().unwrap(), vec![3, 1, 4, 2]);
         assert_eq!(link.jobs.lock().unwrap().used, 0);
         assert!(link.jobs.lock().unwrap().waiting.is_empty());
+    }
+
+    /// Never more engine jobs (= Telegram connections) than `max_jobs`, however many requests are asked at once.
+    #[test]
+    fn never_more_jobs_than_max_jobs_even_when_many_are_asked() {
+        let link = test_link(4);
+        let peak = Arc::new(AtomicUsize::new(0));
+        let now = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let (l, p, n) = (link.clone(), peak.clone(), now.clone());
+            handles.push(std::thread::spawn(move || {
+                let permit = acquire(Duration::from_secs(10), &l).expect("slot in time");
+                let c = n.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(c, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                n.fetch_sub(1, Ordering::SeqCst);
+                drop(permit);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(link.jobs.lock().unwrap().used, 0);
     }
 
     /// A request that gives up (timeout) must leave the line, or it would block everyone behind it.
     #[test]
     fn a_request_that_times_out_leaves_the_line() {
         let link = test_link(1);
-        let held = acquire(Duration::from_secs(10), &link, 0).expect("free slot");
-        assert!(acquire(Duration::from_millis(50), &link, 5).is_none());
+        let held = acquire(Duration::from_secs(10), &link).expect("free slot");
+        assert!(acquire(Duration::from_millis(50), &link).is_none());
         assert!(link.jobs.lock().unwrap().waiting.is_empty());
         drop(held);
-        assert!(acquire(Duration::from_secs(1), &link, 9).is_some());
+        assert!(acquire(Duration::from_secs(1), &link).is_some());
     }
 
     #[test]
