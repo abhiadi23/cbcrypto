@@ -284,7 +284,7 @@ impl Pacer {
             && now.duration_since(s.last_sustain_up).as_secs_f64() >= 1.0
         {
             s.last_sustain_up = now;
-            s.sustain = (s.sustain * 1.02).min(s.sustain_max);
+            s.sustain = (s.sustain * 1.01).min(s.sustain_max);
         }
         if s.slow_start {
             if now.duration_since(s.last_up).as_secs_f64() >= 0.25 {
@@ -416,13 +416,13 @@ impl Pacer {
             Self::credit_tick(&mut s, now);
             if s.credit > s.credit_cap * 0.25 {
                 // flooded while we still thought we had credit: the real bank is smaller than we assumed
-                s.credit_cap = (s.credit_cap * 0.75).max(20.0);
+                s.credit_cap = (s.credit_cap * 0.75).max(6.0).min(s.credit_cap);
             } else {
                 // flooded at the sustained rate: that rate is a bit too high for this bot right now
-                // the rate that was refused is the new ceiling for probing (a bit under it): climbing straight back to
+                // the rate that was refused is the new ceiling for probing (8% under it): climbing straight back to
                 // it costs a 2-3 s pause for every probe, which is more than the probe can ever win back
-                s.sustain_max = (s.sustain * 0.97).max(s.sustain_min).min(s.sustain_max);
-                s.sustain = (s.sustain * 0.92).max(s.sustain_min);
+                s.sustain_max = (s.sustain * 0.92).max(s.sustain_min).min(s.sustain_max);
+                s.sustain = (s.sustain * 0.88).max(s.sustain_min);
             }
             s.credit = 0.0;
             s.last_sustain_up = now;
@@ -551,7 +551,7 @@ mod sim {
 
     /// Seconds to move `mib` requests with `cfg` against `bank_server`, and how many floods it took.
     fn time_to_move(cfg: PacerCfg, mib: f64) -> (usize, usize) {
-        let (_, floods, eff) = run_cfg_eff(cfg, 120, 3.0, bank_server(28.0, 22.0));
+        let (_, floods, eff) = run_cfg_eff(cfg, 120, 3.0, bank_server(20.0, 19.0));
         let (mut moved, mut secs) = (0.0, 120);
         for (i, v) in eff.iter().enumerate() {
             moved += v;
@@ -564,10 +564,10 @@ mod sim {
     #[test]
     fn burst_bank_beats_a_high_floor_against_a_bank_server() {
         let old = PacerCfg { rate: 28.0, burst: 8.0, ceiling: 50.0, step: 0.5, growth: 1.1, slow_start_cap: 28.0, hard_floor: 26.0, burst_credit: 0.0, sustain: 0.0 };
-        let new = PacerCfg { rate: 29.0, burst: 8.0, ceiling: 50.0, step: 0.5, growth: 1.1, slow_start_cap: 29.0, hard_floor: 16.0, burst_credit: 22.0, sustain: 21.0 };
+        let new = PacerCfg { rate: 28.0, burst: 8.0, ceiling: 35.0, step: 0.5, growth: 1.1, slow_start_cap: 28.0, hard_floor: 12.0, burst_credit: 14.0, sustain: 18.0 };
         let (t_old, f_old) = time_to_move(old, 270.0);
         let (t_new, f_new) = time_to_move(new, 270.0);
-        println!("\n[G] 270 MiB, server bank 28 + 22/s: old {t_old} s / {f_old} floods, new {t_new} s / {f_new} floods");
+        println!("\n[G] 270 MiB, server bank 20 + 19/s: old {t_old} s / {f_old} floods, new {t_new} s / {f_new} floods");
         assert!(t_new < t_old, "new settings must finish sooner: {t_new} vs {t_old}");
         assert!(f_new < f_old, "and flood less: {f_new} vs {f_old}");
     }
@@ -631,6 +631,7 @@ mod sim {
         }
         assert_eq!(p.rate(), rate, "and never cut the rate again");
     }
+
 
 
     /// No floods: straight to the top of the band and stay there.
@@ -862,4 +863,4 @@ mod sim {
         assert!(avg(&e_new[90..]) >= 35.0, "credit must climb back to the top when nothing refuses: {:.1}", avg(&e_new[90..]));
         assert!(tr.iter().all(|r| *r <= 40.0 + 1e-9));
     }
-    }
+            }
