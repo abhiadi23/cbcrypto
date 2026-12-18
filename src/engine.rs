@@ -899,7 +899,7 @@ fn session_loop(
         let mut resend = Vec::new();
         for Act(idx, secs) in acts {
             if secs > 0.0 {
-                delayed.push((now + Duration::from_secs_f64(secs), idx));
+                delayed.push((now + Duration::from_secs_f64(secs + crate::pacer::FLOOD_MARGIN), idx));
             } else {
                 resend.push(idx);
             }
@@ -1620,4 +1620,4 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_constants, m)?)?;
     m.add("CoreError", m.py().get_type_bound::<CoreError>())?;
     Ok(())
-        }
+    }
