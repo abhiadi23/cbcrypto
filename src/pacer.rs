@@ -49,10 +49,20 @@ struct PacerSt {
     sustain: f64,
     sustain_min: f64,
     sustain_max: f64,
+    /// what `sustain_max` was configured as: a flood lowers it, a long calm spell lets it climb back
+    sustain_max_cfg: f64,
     credit_last: Instant,
     last_sustain_up: Instant,
     /// until when the last flood's pause runs; a refusal of a request sent before this is that same flood
     flood_covers_until: Option<Instant>,
+}
+
+/// Outcome of `Pacer::acquire_within`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    Granted,
+    Later,
+    Cancelled,
 }
 
 pub struct PacerCfg {
@@ -104,6 +114,7 @@ impl Pacer {
                 sustain: c.sustain.max(1.0),
                 sustain_min: (c.hard_floor * 0.5).max(1.0),
                 sustain_max: c.ceiling.max(c.sustain),
+                sustain_max_cfg: c.ceiling.max(c.sustain),
                 credit_last: now,
                 last_sustain_up: now,
                 flood_covers_until: None,
@@ -178,6 +189,24 @@ impl Pacer {
         }
     }
 
+    /// Like `acquire`, but gives up at once when the permit is more than `max_block` seconds away (a flood
+    /// pause, say), so a connection that still has replies in flight can go and read them instead of
+    /// sleeping on a socket the server is trying to write to.
+    pub fn acquire_within(&self, cancel: &AtomicBool, max_block: f64) -> Wait {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Wait::Cancelled;
+            }
+            let Some(wait) = self.acquire_delay() else {
+                return Wait::Granted;
+            };
+            if wait > max_block {
+                return Wait::Later;
+            }
+            std::thread::sleep(Duration::from_secs_f64(wait.min(0.05)));
+        }
+    }
+
     /// Spend a send permit only if one is available now.
     pub fn try_acquire(&self) -> bool {
         self.acquire_delay().is_none()
@@ -211,6 +240,10 @@ impl Pacer {
 
     pub fn on_success_at(&self, now: Instant) {
         let mut s = self.st.lock().unwrap();
+        // after a long calm spell, let the probing ceiling climb back toward the configured one (1 % per second)
+        if s.sustain_max < s.sustain_max_cfg && s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 60.0) {
+            s.sustain_max = (s.sustain_max * 1.0002).min(s.sustain_max_cfg);
+        }
         if s.credit_cap > 0.0 && s.credit < 1.0 && s.sustain < s.sustain_max
             && s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 30.0)
             && now.duration_since(s.last_sustain_up).as_secs_f64() >= 1.0
@@ -348,6 +381,9 @@ impl Pacer {
                 s.credit_cap = (s.credit_cap * 0.75).max(20.0);
             } else {
                 // flooded at the sustained rate: that rate is a bit too high for this bot right now
+                // the rate that was refused is the new ceiling for probing (a bit under it): climbing straight back to
+                // it costs a 2-3 s pause for every probe, which is more than the probe can ever win back
+                s.sustain_max = (s.sustain * 0.97).max(s.sustain_min).min(s.sustain_max);
                 s.sustain = (s.sustain * 0.92).max(s.sustain_min);
             }
             s.credit = 0.0;
@@ -407,6 +443,7 @@ impl Pacer {
 #[cfg(test)]
 mod sim {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The band used for bots and normal accounts (1 MiB chunks): start 45/s, never above 60/s,
     /// storms may dip to 20/s.
@@ -472,6 +509,59 @@ mod sim {
     fn min(v: &[f64]) -> f64 { v.iter().cloned().fold(1e9, f64::min) }
     fn max(v: &[f64]) -> f64 { v.iter().cloned().fold(0.0, f64::max) }
     fn trace10(tr: &[f64]) -> Vec<i64> { tr.iter().step_by(10).map(|r| r.round() as i64).collect() }
+
+
+    /// Seconds to move `mib` requests with `cfg` against `bank_server`, and how many floods it took.
+    fn time_to_move(cfg: PacerCfg, mib: f64) -> (usize, usize) {
+        let (_, floods, eff) = run_cfg_eff(cfg, 120, 3.0, bank_server(28.0, 22.0));
+        let (mut moved, mut secs) = (0.0, 120);
+        for (i, v) in eff.iter().enumerate() {
+            moved += v;
+            if moved >= mib { secs = i + 1; break; }
+        }
+        (secs, floods)
+    }
+
+    /// The old download settings (no burst bank, a 26/s floor) against the new ones, same server.
+    #[test]
+    fn burst_bank_beats_a_high_floor_against_a_bank_server() {
+        let old = PacerCfg { rate: 28.0, burst: 8.0, ceiling: 50.0, step: 0.5, growth: 1.1, slow_start_cap: 28.0, hard_floor: 26.0, burst_credit: 0.0, sustain: 0.0 };
+        let new = PacerCfg { rate: 29.0, burst: 8.0, ceiling: 50.0, step: 0.5, growth: 1.1, slow_start_cap: 29.0, hard_floor: 16.0, burst_credit: 22.0, sustain: 21.0 };
+        let (t_old, f_old) = time_to_move(old, 270.0);
+        let (t_new, f_new) = time_to_move(new, 270.0);
+        println!("\n[G] 270 MiB, server bank 28 + 22/s: old {t_old} s / {f_old} floods, new {t_new} s / {f_new} floods");
+        assert!(t_new < t_old, "new settings must finish sooner: {t_new} vs {t_old}");
+        assert!(f_new < f_old, "and flood less: {f_new} vs {f_old}");
+    }
+
+    #[test]
+    fn acquire_within_does_not_sleep_through_a_pause() {
+        let cfg = PacerCfg { rate: 50.0, burst: 8.0, ceiling: 60.0, step: 0.5, growth: 1.1, slow_start_cap: 60.0, hard_floor: 20.0, burst_credit: 0.0, sustain: 0.0 };
+        let p = Pacer::new(&cfg);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(p.acquire_within(&cancel, 0.03), Wait::Granted);
+        p.on_flood_wait(3.0);
+        let t = Instant::now();
+        assert_eq!(p.acquire_within(&cancel, 0.03), Wait::Later);
+        assert!(t.elapsed() < Duration::from_millis(100), "must return at once, took {:?}", t.elapsed());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(p.acquire_within(&cancel, 0.03), Wait::Cancelled);
+    }
+
+    #[test]
+    fn replies_to_one_refused_pipeline_count_as_one_flood() {
+        let cfg = PacerCfg { rate: 50.0, burst: 8.0, ceiling: 60.0, step: 0.5, growth: 1.1, slow_start_cap: 60.0, hard_floor: 20.0, burst_credit: 0.0, sustain: 0.0 };
+        let p = Pacer::new(&cfg);
+        let sent = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(p.on_flood_wait_for(3.0, Some(sent)), "the first answer is the news");
+        let rate = p.rate();
+        for _ in 0..7 {
+            assert!(!p.on_flood_wait_for(3.0, Some(sent)), "answers to requests sent before the pause carry no news");
+        }
+        assert_eq!(p.rate(), rate, "and never cut the rate again");
+    }
+
 
     /// No floods: straight to the top of the band and stay there.
     #[test]
@@ -702,4 +792,4 @@ mod sim {
         assert!(avg(&e_new[90..]) >= 35.0, "credit must climb back to the top when nothing refuses: {:.1}", avg(&e_new[90..]));
         assert!(tr.iter().all(|r| *r <= 40.0 + 1e-9));
     }
-                    }
+            }
