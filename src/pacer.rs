@@ -51,11 +51,22 @@ struct PacerSt {
     sustain_max: f64,
     /// what `sustain_max` was configured as: a flood lowers it, a long calm spell lets it climb back
     sustain_max_cfg: f64,
+    /// when the last flood pause ended (the permits that follow are released on a ramp, see `acquire_delay`)
+    ramp_from: Option<Instant>,
+    last_resume: Option<Instant>,
+    last_grant: Instant,
     credit_last: Instant,
     last_sustain_up: Instant,
     /// until when the last flood's pause runs; a refusal of a request sent before this is that same flood
     flood_covers_until: Option<Instant>,
 }
+
+/// A flood's wait is honoured to the second by the server only if we come back a little later than it says: every
+/// log shows the first request sent exactly at the end of a 2-3 s wait being refused again.
+pub const FLOOD_MARGIN: f64 = 0.4;
+/// After a pause the permits ramp from 20% to 100% of the rate over this long, so the first requests act as probes
+/// instead of the whole pipeline going out at once into a server that may still be refusing.
+const RAMP_SECS: f64 = 1.5;
 
 /// Outcome of `Pacer::acquire_within`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,6 +126,9 @@ impl Pacer {
                 sustain_min: (c.hard_floor * 0.5).max(1.0),
                 sustain_max: c.ceiling.max(c.sustain),
                 sustain_max_cfg: c.ceiling.max(c.sustain),
+                ramp_from: None,
+                last_resume: None,
+                last_grant: now,
                 credit_last: now,
                 last_sustain_up: now,
                 flood_covers_until: None,
@@ -223,10 +237,31 @@ impl Pacer {
             s.pause_until = None;
             s.tokens = 0.0; // no burst when the cooldown ends
             s.last_refill = now;
+            s.ramp_from = Some(now);
+            s.last_resume = Some(now);
+        }
+        if let Some(r) = s.ramp_from {
+            let x = now.duration_since(r).as_secs_f64() / RAMP_SECS;
+            if x < 1.0 {
+                // ramping: one permit per gap, nothing banked, so the first sends after a flood are a trickle
+                let gap = 1.0 / (Self::eff_rate(&s) * (0.2 + 0.8 * x)).max(0.001);
+                let since = now.duration_since(s.last_grant).as_secs_f64();
+                if since < gap {
+                    return Some(gap - since);
+                }
+                s.last_grant = now;
+                s.last_refill = now;
+                s.tokens = 0.0;
+                Self::note_grant(&mut s, now, 1);
+                return None;
+            }
+            s.ramp_from = None;
+            s.last_refill = now;
         }
         Self::refill(&mut s, now);
         if s.tokens >= 1.0 {
             s.tokens -= 1.0;
+            s.last_grant = now;
             Self::note_grant(&mut s, now, 1);
             None
         } else {
@@ -240,9 +275,9 @@ impl Pacer {
 
     pub fn on_success_at(&self, now: Instant) {
         let mut s = self.st.lock().unwrap();
-        // after a long calm spell, let the probing ceiling climb back toward the configured one (1 % per second)
-        if s.sustain_max < s.sustain_max_cfg && s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 60.0) {
-            s.sustain_max = (s.sustain_max * 1.0002).min(s.sustain_max_cfg);
+        // after 20 s of calm, let the probing ceiling climb back toward the configured one (~3 % per second at 15 requests/s)
+        if s.sustain_max < s.sustain_max_cfg && s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 20.0) {
+            s.sustain_max = (s.sustain_max * 1.002).min(s.sustain_max_cfg);
         }
         if s.credit_cap > 0.0 && s.credit < 1.0 && s.sustain < s.sustain_max
             && s.last_down.map_or(true, |d| now.duration_since(d).as_secs_f64() >= 30.0)
@@ -315,15 +350,18 @@ impl Pacer {
     /// in-flight requests that answer with the same flood while that pause is already running.
     pub fn on_flood_wait(&self, secs: f64) -> bool {
         let now = Instant::now();
+        // refused again right after coming back from a pause: the server's real penalty is longer than it said
+        let again = self.st.lock().unwrap().last_resume.map_or(false, |r| now.duration_since(r).as_secs_f64() < 4.0);
+        let wait = (secs.max(0.0) * if again { 1.5 } else { 1.0 }).min(60.0) + FLOOD_MARGIN;
         {
             let mut s = self.st.lock().unwrap();
-            let until = now + Duration::from_secs_f64(secs.max(0.0).min(60.0));
+            let until = now + Duration::from_secs_f64(wait);
             if s.flood_covers_until.map_or(true, |t| until > t) {
                 s.flood_covers_until = Some(until);
             }
         }
         self.on_flood_at(now);
-        let until = now + Duration::from_secs_f64(secs.max(0.0).min(60.0));
+        let until = now + Duration::from_secs_f64(wait);
         let mut s = self.st.lock().unwrap();
         let fresh = s.pause_until.map_or(true, |t| now >= t);
         if s.pause_until.map_or(true, |t| until > t) {
@@ -532,6 +570,38 @@ mod sim {
         println!("\n[G] 270 MiB, server bank 28 + 22/s: old {t_old} s / {f_old} floods, new {t_new} s / {f_new} floods");
         assert!(t_new < t_old, "new settings must finish sooner: {t_new} vs {t_old}");
         assert!(f_new < f_old, "and flood less: {f_new} vs {f_old}");
+    }
+
+
+    #[test]
+    fn after_a_flood_the_pause_has_a_margin_and_sends_ramp_up() {
+        let cfg = PacerCfg { rate: 50.0, burst: 8.0, ceiling: 60.0, step: 0.5, growth: 1.1, slow_start_cap: 60.0, hard_floor: 20.0, burst_credit: 0.0, sustain: 0.0 };
+        let p = Pacer::new(&cfg);
+        let cancel = AtomicBool::new(false);
+        let t0 = Instant::now();
+        p.on_flood_wait(0.0); // a 0 s wait still keeps the margin
+        assert!(p.acquire(&cancel));
+        let waited = t0.elapsed().as_secs_f64();
+        assert!(waited >= FLOOD_MARGIN - 0.02, "came back too early: {waited}");
+        // the next permits are a trickle (20% of 50/s = 10/s at first), not a burst of the 8 banked ones
+        let t1 = Instant::now();
+        for _ in 0..4 { assert!(p.acquire(&cancel)); }
+        let ramp = t1.elapsed().as_secs_f64();
+        assert!(ramp >= 0.25, "4 permits right after a pause must be spread out, took {ramp}");
+    }
+
+    #[test]
+    fn a_second_flood_right_after_coming_back_waits_longer() {
+        let cfg = PacerCfg { rate: 50.0, burst: 8.0, ceiling: 60.0, step: 0.5, growth: 1.1, slow_start_cap: 60.0, hard_floor: 20.0, burst_credit: 0.0, sustain: 0.0 };
+        let p = Pacer::new(&cfg);
+        let cancel = AtomicBool::new(false);
+        p.on_flood_wait(0.0);
+        assert!(p.acquire(&cancel)); // resumed
+        let t = Instant::now();
+        p.on_flood_wait(2.0); // refused again at once
+        assert!(p.acquire(&cancel));
+        let waited = t.elapsed().as_secs_f64();
+        assert!(waited >= 2.0 * 1.5 + FLOOD_MARGIN - 0.1, "must wait 1.5x the asked time plus the margin: {waited}");
     }
 
     #[test]
@@ -792,4 +862,4 @@ mod sim {
         assert!(avg(&e_new[90..]) >= 35.0, "credit must climb back to the top when nothing refuses: {:.1}", avg(&e_new[90..]));
         assert!(tr.iter().all(|r| *r <= 40.0 + 1e-9));
     }
-            }
+    }
