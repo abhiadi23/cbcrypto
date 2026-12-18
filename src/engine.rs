@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 
-use crate::pacer::{Pacer, PacerCfg};
+use crate::pacer::{Pacer, PacerCfg, Wait};
 use crate::{ctr_apply, pack_fill, packed_len, parse_plain, unpack_core};
 
 pyo3::create_exception!(cbcrypto, CoreError, pyo3::exceptions::PyException);
@@ -608,6 +608,9 @@ impl Shared {
     }
 }
 
+/// With replies in flight, wait at most this long (seconds) for a send permit before going to read them.
+const READ_FIRST_WITHIN: f64 = 0.03;
+
 fn parse_flood(message: &str) -> Option<f64> {
     for p in ["FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_", "SLOWMODE_WAIT_"] {
         if let Some(r) = message.strip_prefix(p) {
@@ -695,6 +698,9 @@ fn session_loop(
     inflight: &mut HashMap<i64, usize>,
     delayed: &mut Vec<(Instant, usize)>,
 ) -> Res<()> {
+    // when each request in flight was sent: a FLOOD_WAIT answer to a request sent before the pause that an earlier
+    // answer already started is the same flood, and must not be counted (or cut the rate) again
+    let mut sent_at: HashMap<i64, Instant> = HashMap::new();
     loop {
         if sh.cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
@@ -705,12 +711,22 @@ fn session_loop(
         while let Some(pos) = delayed.iter().position(|d| d.0 <= now) {
             let idx = delayed[pos].1;
             if let Some(p) = &sh.pacer {
-                if !p.acquire(&sh.cancel) {
-                    return Err(EngineError::Cancelled);
+                if inflight.is_empty() {
+                    if !p.acquire(&sh.cancel) {
+                        return Err(EngineError::Cancelled);
+                    }
+                } else {
+                    // replies are waiting on this socket: never sleep through a flood pause with them unread
+                    match p.acquire_within(&sh.cancel, READ_FIRST_WITHIN) {
+                        Wait::Granted => {}
+                        Wait::Later => break,
+                        Wait::Cancelled => return Err(EngineError::Cancelled),
+                    }
                 }
             }
             let mid = send_chunk(sh, cfg, c, idx)?;
             delayed.swap_remove(pos);
+            sent_at.insert(mid, Instant::now());
             if let Some(old) = inflight.insert(mid, idx) {
                 sh.requeue(old);
             }
@@ -719,13 +735,28 @@ fn session_loop(
         while inflight.len() + delayed.len() < cfg.inflight {
             let Some(idx) = sh.take() else { break };
             if let Some(p) = &sh.pacer {
-                if !p.acquire(&sh.cancel) {
-                    sh.requeue(idx);
-                    return Err(EngineError::Cancelled);
+                if inflight.is_empty() {
+                    if !p.acquire(&sh.cancel) {
+                        sh.requeue(idx);
+                        return Err(EngineError::Cancelled);
+                    }
+                } else {
+                    match p.acquire_within(&sh.cancel, READ_FIRST_WITHIN) {
+                        Wait::Granted => {}
+                        Wait::Later => {
+                            sh.requeue(idx);
+                            break;
+                        }
+                        Wait::Cancelled => {
+                            sh.requeue(idx);
+                            return Err(EngineError::Cancelled);
+                        }
+                    }
                 }
             }
             match send_chunk(sh, cfg, c, idx) {
                 Ok(mid) => {
+                    sent_at.insert(mid, Instant::now());
                     if let Some(old) = inflight.insert(mid, idx) {
                         sh.requeue(old); // msg_id collision: never lose the earlier chunk
                     }
@@ -769,6 +800,7 @@ fn session_loop(
             match ev {
                 Event::File { req, data } if cfg.mode == Mode::Download => {
                     dbg_log!("file for req {req} known={}", inflight.contains_key(&req));
+                    sent_at.remove(&req);
                     if let Some(idx) = inflight.remove(&req) {
                         let off = sh.start + idx as u64 * sh.unit;
                         let expect = (sh.size - off).min(sh.unit) as usize;
@@ -806,17 +838,21 @@ fn session_loop(
                     }
                 }
                 Event::RpcError { req, code, message } => {
+                    let sent = sent_at.remove(&req);
                     if let Some(idx) = inflight.remove(&req) {
                         if let Some(secs) = parse_flood(&message) {
                             let mut slept = sh.flood_slept.lock().unwrap();
                             eprintln!("[cbcrypto] FLOOD_WAIT {secs}s on chunk {idx}");
-                            if secs > sh.flood_each_cap || *slept + secs > sh.flood_total_cap {
+                            // a refused pipeline answers once per request but waits once, side by side
+                            let fresh = match &sh.pacer {
+                                Some(p) => p.on_flood_wait_for(secs, sent),
+                                None => true,
+                            };
+                            let add = if fresh { secs } else { 0.0 };
+                            if secs > sh.flood_each_cap || *slept + add > sh.flood_total_cap {
                                 fatal = Some(EngineError::Rpc { code, message });
                             } else {
-                                *slept += secs;
-                                if let Some(p) = &sh.pacer {
-                                    p.on_flood_wait(secs);
-                                }
+                                *slept += add;
                                 acts.push(Act(idx, secs));
                             }
                         } else if (500..600).contains(&code) && sh.server_errs.fetch_add(1, Ordering::Relaxed) < 20 {
@@ -874,10 +910,33 @@ fn session_loop(
     }
 }
 
+/// A connection that broke counts as a failure only if the job made no progress since the last one: a socket the
+/// server closed after a flood pause is routine and must not use up the job's reconnect budget (it used to fail
+/// the whole range after a handful of them, at 8/8 chunks done).
+fn note_reconnect(sh: &Shared, failures: &mut u32, last_done: &mut usize) {
+    let done = sh.completed.load(Ordering::SeqCst);
+    if done > *last_done {
+        *failures = 0;
+        *last_done = done;
+    }
+    *failures += 1;
+}
+
+/// The first reconnect after progress is immediate (the old 0.5 s x n sleep cost more than the lost socket);
+/// repeated failures without progress back off.
+fn reconnect_pause(failures: u32) -> f64 {
+    if failures <= 1 {
+        0.0
+    } else {
+        (0.25 * (failures - 1) as f64).min(2.0)
+    }
+}
+
 fn worker(sh: Arc<Shared>, cfg: TransferCfg) {
     let mut conn: Option<Conn> = None;
     let mut inflight: HashMap<i64, usize> = HashMap::new();
     let mut failures = 0u32;
+    let mut last_done = sh.completed.load(Ordering::SeqCst);
     loop {
         if sh.cancel.load(Ordering::Relaxed) {
             break;
@@ -915,12 +974,12 @@ fn worker(sh: Arc<Shared>, cfg: TransferCfg) {
                     sh.requeue(idx);
                 }
                 conn = None;
-                failures += 1;
+                note_reconnect(&sh, &mut failures, &mut last_done);
                 if failures > cfg.max_reconnects {
                     sh.fail(e);
                     break;
                 }
-                if !sh.sleep_cancellable(0.5 * failures as f64) {
+                if !sh.sleep_cancellable(reconnect_pause(failures)) {
                     break;
                 }
             }
@@ -1103,6 +1162,7 @@ impl ConnPool {
 fn native_worker(sh: Arc<Shared>, cfg: TransferCfg, pool: Arc<ConnPool>) {
     let mut inflight: HashMap<i64, usize> = HashMap::new();
     let mut failures = 0u32;
+    let mut last_done = sh.completed.load(Ordering::SeqCst);
     loop {
         if sh.cancel.load(Ordering::Relaxed) {
             break;
@@ -1139,12 +1199,12 @@ fn native_worker(sh: Arc<Shared>, cfg: TransferCfg, pool: Arc<ConnPool>) {
                     sh.requeue(idx);
                 }
                 drop(lease);
-                failures += 1;
+                note_reconnect(&sh, &mut failures, &mut last_done);
                 if failures > cfg.max_reconnects {
                     sh.fail(e);
                     break;
                 }
-                if !sh.sleep_cancellable(0.5 * failures as f64) {
+                if !sh.sleep_cancellable(reconnect_pause(failures)) {
                     break;
                 }
             }
@@ -1560,4 +1620,4 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_constants, m)?)?;
     m.add("CoreError", m.py().get_type_bound::<CoreError>())?;
     Ok(())
-}
+        }
