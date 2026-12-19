@@ -863,4 +863,4 @@ mod sim {
         assert!(avg(&e_new[90..]) >= 35.0, "credit must climb back to the top when nothing refuses: {:.1}", avg(&e_new[90..]));
         assert!(tr.iter().all(|r| *r <= 40.0 + 1e-9));
     }
-            }
+                    }
