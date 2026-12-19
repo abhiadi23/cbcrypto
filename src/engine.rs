@@ -1077,6 +1077,44 @@ struct PoolSt {
     /// connections that exist: idle ones plus the ones leased to a worker
     open: usize,
     cap: usize,
+    /// how many connections are allowed right now: `cap`, less while the server keeps resetting them
+    soft: usize,
+    /// resets in the last few seconds
+    resets: Vec<Instant>,
+    last_reset: Instant,
+}
+
+/// This many resets within `RESET_WINDOW` take one connection away from the pool (never below `MIN_CONNS`).
+const RESET_LIMIT: usize = 4;
+const RESET_WINDOW: Duration = Duration::from_secs(10);
+const MIN_CONNS: usize = 2;
+/// One connection comes back after this long without a reset.
+const RESTORE_AFTER: Duration = Duration::from_secs(30);
+
+impl PoolSt {
+    fn new() -> Self {
+        PoolSt { idle: Vec::new(), open: 0, cap: 1, soft: usize::MAX, resets: Vec::new(), last_reset: Instant::now() }
+    }
+    /// Connections this pool may have open now.
+    fn limit(&mut self, now: Instant) -> usize {
+        if self.soft < self.cap && now.duration_since(self.last_reset) >= RESTORE_AFTER {
+            self.soft += 1;
+            self.last_reset = now;
+        }
+        self.soft.min(self.cap).max(1)
+    }
+    /// The server closed a connection under us. Resets in a burst mean there are more sockets than it tolerates
+    /// (the speed logs show a reset every ~4 requests with many open and none with few), so open fewer.
+    fn note_reset(&mut self, now: Instant) {
+        self.resets.retain(|t| now.duration_since(*t) < RESET_WINDOW);
+        self.resets.push(now);
+        if self.resets.len() >= RESET_LIMIT {
+            let cur = self.soft.min(self.cap);
+            self.soft = cur.saturating_sub(1).max(MIN_CONNS.min(self.cap));
+            self.resets.clear();
+            self.last_reset = now;
+        }
+    }
 }
 /// an idle connection older than this may have been closed by the server: do not trust it
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -1091,7 +1129,7 @@ fn conn_pool(p: &NativeParams) -> Arc<ConnPool> {
     let mut m = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
     let pool = m
         .entry(pool_key(&p.conn))
-        .or_insert_with(|| Arc::new(ConnPool { st: Mutex::new(PoolSt { idle: Vec::new(), open: 0, cap: 1 }), cv: Condvar::new() }))
+        .or_insert_with(|| Arc::new(ConnPool { st: Mutex::new(PoolSt::new()), cv: Condvar::new() }))
         .clone();
     {
         let mut st = pool.st.lock().unwrap();
@@ -1141,7 +1179,8 @@ impl ConnPool {
             if let Some((c, _)) = st.idle.pop() {
                 return Ok(Lease { pool: self.clone(), conn: Some(c) });
             }
-            if st.open < st.cap {
+            let limit = st.limit(now);
+            if st.open < limit {
                 st.open += 1;
                 drop(st);
                 return match Conn::connect(cfg) {
@@ -1199,6 +1238,7 @@ fn native_worker(sh: Arc<Shared>, cfg: TransferCfg, pool: Arc<ConnPool>) {
                     sh.requeue(idx);
                 }
                 drop(lease);
+                pool.st.lock().unwrap().note_reset(Instant::now());
                 note_reconnect(&sh, &mut failures, &mut last_done);
                 if failures > cfg.max_reconnects {
                     sh.fail(e);
@@ -1620,4 +1660,30 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_constants, m)?)?;
     m.add("CoreError", m.py().get_type_bound::<CoreError>())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_resets_shrink_the_pool_and_calm_brings_it_back() {
+        let mut st = PoolSt::new();
+        st.cap = 4;
+        let t0 = Instant::now();
+        assert_eq!(st.limit(t0), 4);
+        for i in 0..3 {
+            st.note_reset(t0 + Duration::from_millis(100 * i));
+        }
+        assert_eq!(st.limit(t0 + Duration::from_secs(1)), 4, "three resets are not a burst");
+        st.note_reset(t0 + Duration::from_millis(400));
+        assert_eq!(st.limit(t0 + Duration::from_secs(1)), 3, "four in 10 s take one connection away");
+        for i in 0..8 {
+            st.note_reset(t0 + Duration::from_millis(500 + 100 * i));
+        }
+        assert_eq!(st.limit(t0 + Duration::from_secs(2)), 2, "and again, but never below the minimum");
+        assert_eq!(st.limit(t0 + Duration::from_secs(10)), 2);
+        assert_eq!(st.limit(t0 + Duration::from_secs(40)), 3, "30 s without a reset gives one back");
+        assert_eq!(st.limit(t0 + Duration::from_secs(75)), 4);
+    }
 }
